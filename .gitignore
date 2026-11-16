@@ -11,6 +11,9 @@ __pycache__/
 # Local database
 db.sqlite3
 
+# Local uploads, private files and collected static files
+var/
+
 # Test cache
 .pytest_cache/
 
