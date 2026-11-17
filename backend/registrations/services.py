@@ -1,9 +1,9 @@
 """Registration rules (backend spec "Registration rules" and "Files")."""
 
-import secrets
 import uuid
 from datetime import date
 
+from django.conf import settings
 from django.db import IntegrityError, transaction
 
 from api import storage
@@ -16,9 +16,9 @@ from messaging.services import registration_recipient, send_after_commit
 
 from .models import FileKind, PaymentStatus, RegStatus, Registration, RegistrationFile, StatusHistory
 
-EDITABLE_STATUSES = {RegStatus.DRAFT, RegStatus.NEEDS_CHANGES}
-SEAT_HOLDING_PAYMENT = (PaymentStatus.SUCCESS, PaymentStatus.OFFLINE_PENDING)
-MAX_FILES = {FileKind.PHOTO: 5, FileKind.PAYMENT_ACK: 5, FileKind.ID_PROOF: 1}
+EDITABLE_STATUSES = {RegStatus.DRAFT}
+UPLOAD_KINDS = {FileKind.PHOTO, FileKind.ID_PROOF}
+MAX_FILES = {FileKind.PHOTO: 5, FileKind.ID_PROOF: 1}
 
 TEXT_LIMITS = {
     'full_name': 120, 'occupation': 120, 'city': 80, 'education': 120, 'profession': 120,
@@ -29,7 +29,6 @@ DECLARATIONS = ['decl_info_correct', 'decl_rules', 'decl_rehearsals', 'decl_medi
 ENUMS = {
     'marital_status': {'married', 'unmarried'},
     'id_proof_type': {'aadhaar', 'pan', 'dl', 'voter_id'},
-    'payment_mode': {'online', 'offline'},
 }
 
 
@@ -51,9 +50,8 @@ def deadline_passed(settings_row) -> bool:
 
 
 def seats_used() -> int:
-    """Backend spec: submitted registrations with payment success or offline_pending."""
-    return (Registration.objects.filter(submitted_at__isnull=False, payment_status__in=SEAT_HOLDING_PAYMENT)
-            .exclude(status=RegStatus.WAITLISTED).count())
+    """Spec 5.1.6: a seat is taken by a submitted registration whose payment succeeded."""
+    return Registration.objects.filter(status=RegStatus.SUBMITTED, payment_status=PaymentStatus.SUCCESS).count()
 
 
 def add_history(reg, from_status, to_status, note=None, admin=None):
@@ -135,7 +133,7 @@ def _validate_fields(data: dict) -> dict:
 
 def _assert_editable(reg, settings_row):
     if reg.status not in EDITABLE_STATUSES:
-        raise ApiError('forbidden', "This registration can't be edited now")
+        raise ApiError('forbidden', 'This registration can no longer be edited')
     if deadline_passed(settings_row):
         raise ApiError('registration_closed')
 
@@ -154,8 +152,8 @@ def update_draft(reg: Registration, data: dict) -> Registration:
 # ---------------------------------------------------------------- files
 
 def add_file(reg: Registration, kind: str, uploaded) -> RegistrationFile:
-    if kind not in FileKind.values:
-        raise validation_error({'kind': 'Choose photo, id_proof or payment_ack'})
+    if kind not in UPLOAD_KINDS:
+        raise validation_error({'kind': 'Choose photo or id_proof'})
     data, ext, mime = read_upload(uploaded, kind)
     key = f'registrations/{reg.id}/{kind}/{uuid.uuid4().hex}.{ext}'
     old_keys = []
@@ -193,7 +191,7 @@ def delete_file(reg: Registration, file_id) -> None:
 
 # ---------------------------------------------------------------- submit
 
-def _full_validation(reg: Registration, payment_mode: str):
+def _full_validation(reg: Registration):
     errors = {}
     required = {
         'full_name': 'Enter your full name', 'city': 'Enter your city or town',
@@ -218,65 +216,48 @@ def _full_validation(reg: Registration, payment_mode: str):
         errors['photos'] = 'Upload 1 to 5 photographs'
     if counts[FileKind.ID_PROOF] != 1:
         errors['id_proof'] = 'Upload your ID proof'
-    if payment_mode == 'offline' and not 1 <= counts[FileKind.PAYMENT_ACK] <= 5:
-        errors['payment_ack'] = 'Upload 1 to 5 payment acknowledgements'
     if errors:
         raise validation_error(errors)
 
 
-def submit(reg: Registration, payment_mode: str, request) -> Registration:
-    if payment_mode not in ('online', 'offline'):
-        raise validation_error({'payment_mode': 'Choose online or offline'})
-
-    # Idempotent: a second submit of an already-submitted registration returns it unchanged.
-    if reg.status not in EDITABLE_STATUSES:
+def submit(reg: Registration, request) -> Registration:
+    """POST /me/registration/submit (spec 5.1.4). Idempotent once submitted."""
+    if reg.status != RegStatus.DRAFT:
         return reg
-
-    resubmission = reg.status == RegStatus.NEEDS_CHANGES
-    _full_validation(reg, payment_mode)
+    _full_validation(reg)
 
     with transaction.atomic():
         settings_row = EventSettings.load(lock=True)             # global submit lock (reg_no + seats)
         reg = Registration.objects.select_for_update().get(pk=reg.pk)
-        if reg.status not in EDITABLE_STATUSES:
+        if reg.status != RegStatus.DRAFT:
             return reg
+        # Checks in the order of spec 5.1.4.
         if deadline_passed(settings_row):
             raise ApiError('registration_closed')
         if reg.marital_status != 'married':
             raise ApiError('not_eligible')
-        email = reg.email.lower()
-        if Registration.objects.filter(submitted_email=email).exclude(pk=reg.pk).exists():
-            raise ApiError('duplicate_email')
         if (Registration.objects.filter(mobile=reg.mobile, submitted_at__isnull=False)
                 .exclude(pk=reg.pk).exists()):
             raise ApiError('duplicate_mobile')
-
-        from_status = reg.status
+        email = reg.email.lower()
+        if Registration.objects.filter(submitted_email=email).exclude(pk=reg.pk).exists():
+            raise ApiError('duplicate_email')
+        if seats_used() >= settings_row.seat_limit:
+            if not settings_row.waitlist_enabled:
+                raise ApiError('seats_full')
+            reg.status = RegStatus.WAITLISTED
+            reg.payment_status = PaymentStatus.UNPAID
+        else:
+            reg.status = RegStatus.SUBMITTED
+            reg.payment_status = PaymentStatus.PENDING
+        reg.reg_no = f'{settings_row.reg_no_prefix}-{settings_row.next_reg_seq:04d}'
+        settings_row.next_reg_seq += 1
+        settings_row.save(update_fields=['next_reg_seq', 'updated_at'])
+        reg.submitted_at = now()
         reg.age = age_on(reg.dob, today_ist())
         reg.declared_at = now()
         reg.declared_ip = client_ip(request)
         reg.submitted_email = email
-        reg.admin_note = None
-
-        if resubmission:
-            # Back to review; reg_no and payment are kept (assumption A-04).
-            if reg.payment_status in (PaymentStatus.UNPAID, PaymentStatus.FAILED):
-                reg.payment_mode = payment_mode
-            reg.status = RegStatus.SUBMITTED
-        else:
-            if seats_used() >= settings_row.seat_limit:
-                if not settings_row.waitlist_enabled:
-                    raise ApiError('seats_full')
-                reg.status = RegStatus.WAITLISTED
-            else:
-                reg.status = RegStatus.SUBMITTED
-            reg.reg_no = f'{settings_row.reg_no_prefix}-{settings_row.next_reg_seq:04d}'
-            settings_row.next_reg_seq += 1
-            settings_row.save(update_fields=['next_reg_seq', 'updated_at'])
-            reg.submitted_at = now()
-            reg.payment_mode = payment_mode
-            if reg.status != RegStatus.WAITLISTED and payment_mode == 'offline':
-                reg.payment_status = PaymentStatus.OFFLINE_PENDING
         try:
             with transaction.atomic():
                 reg.save()
@@ -284,64 +265,30 @@ def submit(reg: Registration, payment_mode: str, request) -> Registration:
             if Registration.objects.filter(submitted_email=email).exclude(pk=reg.pk).exists():
                 raise ApiError('duplicate_email')
             raise
-        if (not resubmission and reg.status != RegStatus.WAITLISTED
-                and reg.payment_status == PaymentStatus.OFFLINE_PENDING):
-            from payments.services import create_offline_payment
-            create_offline_payment(reg, settings_row)
-        add_history(reg, from_status, reg.status, 'Resubmitted' if resubmission else None)
-        if not resubmission:
-            send_after_commit('registration_received', ['whatsapp', 'email'], registration_recipient(reg),
-                              {'reg_no': reg.reg_no}, registration=reg)
+        add_history(reg, RegStatus.DRAFT, reg.status)
+        send_after_commit('registration_received', ['whatsapp', 'email'], registration_recipient(reg),
+                          {'reg_no': reg.reg_no}, registration=reg,
+                          key=f'registration:{reg.id}:registration_received')
     return reg
 
 
-# ---------------------------------------------------------------- admin status changes
+# ---------------------------------------------------------------- waitlist (spec 14 D1)
 
-ADMIN_TARGETS = {
-    RegStatus.PAYMENT_VERIFIED, RegStatus.UNDER_REVIEW, RegStatus.SHORTLISTED,
-    RegStatus.NOT_SELECTED, RegStatus.NEEDS_CHANGES, RegStatus.SUBMITTED,
-}
-STATUS_TEMPLATE = {
-    RegStatus.SHORTLISTED: 'shortlisted',
-    RegStatus.NEEDS_CHANGES: 'needs_changes',
-    RegStatus.NOT_SELECTED: 'not_selected',
-}
-
-
-def change_status(reg_id, status: str, note: str, admin, request=None) -> Registration:
-    """Admin status change. Raises ApiError when the change is not allowed."""
-    from audit.services import record
-
-    if status not in ADMIN_TARGETS:
-        raise validation_error({'status': 'Choose a valid status'})
-    if status == RegStatus.NEEDS_CHANGES and not (note or '').strip():
-        raise validation_error({'note': 'Tell the contestant what to change'})
+def promote_from_waitlist():
+    """When a seat frees up (e.g. a full refund), the oldest waitlisted registration may pay."""
     with transaction.atomic():
-        reg = Registration.objects.select_for_update().filter(pk=reg_id).first()
+        settings_row = EventSettings.load(lock=True)
+        if not settings_row.waitlist_enabled or seats_used() >= settings_row.seat_limit:
+            return None
+        reg = (Registration.objects.select_for_update().filter(status=RegStatus.WAITLISTED)
+               .order_by('submitted_at').first())
         if reg is None:
-            raise ApiError('not_found')
-        if reg.status == RegStatus.DRAFT:
-            raise ApiError('conflict', 'This registration has not been submitted yet')
-        if status == RegStatus.PAYMENT_VERIFIED and reg.payment_status != PaymentStatus.SUCCESS:
-            raise ApiError('conflict', 'The payment is not complete yet')
-        before = reg.status
-        reg.status = status
-        if status == RegStatus.NEEDS_CHANGES:
-            reg.admin_note = note.strip()
-        if status == RegStatus.SHORTLISTED:
-            reg.shortlisted_at = reg.shortlisted_at or now()
-            if not reg.qr_token:
-                reg.qr_token = secrets.token_urlsafe(32)
-        reg.save()
-        add_history(reg, before, status, note, admin)
-        record(request, 'registration.status', 'registration', reg.id,
-               f'{reg.reg_no or reg.full_name}: {before} -> {status}',
-               before={'status': before}, after={'status': status, 'note': note})
-        template = STATUS_TEMPLATE.get(status)
-        if template:
-            send_after_commit(template, ['whatsapp', 'email'], registration_recipient(reg),
-                              {'reg_no': reg.reg_no or '', 'note': note or ''}, registration=reg)
-            if status == RegStatus.SHORTLISTED:
-                send_after_commit('finale_pass', ['whatsapp'], registration_recipient(reg),
-                                  {'reg_no': reg.reg_no or ''}, registration=reg)
+            return None
+        reg.status = RegStatus.SUBMITTED
+        reg.payment_status = PaymentStatus.PENDING
+        reg.save(update_fields=['status', 'payment_status', 'updated_at'])
+        add_history(reg, RegStatus.WAITLISTED, RegStatus.SUBMITTED, 'Seat freed up')
+        send_after_commit('payment_reminder', ['whatsapp', 'email'], registration_recipient(reg),
+                          {'link': f'{settings.SITE_URL}/my'}, registration=reg,
+                          key=f'registration:{reg.id}:waitlist_promoted')
     return reg

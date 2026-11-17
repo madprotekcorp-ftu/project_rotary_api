@@ -13,15 +13,15 @@ from rest_framework.views import APIView
 from accounts.permissions import SA_A, SA_A_V, SA_ONLY, IsContestant
 from api.exceptions import ApiError, validation_error
 from api.pagination import paginate
-from api.pdf import build_pdf
 from api.utils import apply_date_range, ist_date
 from audit.services import record
-from content.services import event_data
-from messaging.services import send
+from messaging.models import MessageLog
+from messaging.services import delivery_out, send
 from payments.services import order_response
 
 from . import services
 from .models import OrderStatus, Ticket, TicketCategory, TicketOrder, TicketStatus
+from .passes import pass_pdf
 
 
 # ---------------------------------------------------------------- shapes
@@ -31,7 +31,9 @@ def ticket_out(t):
 
 
 def order_out(o):
+    """Spec 7.6 A22."""
     return {
+        'id': str(o.id),
         'order_id': str(o.id),
         'order_no': o.order_no,
         'category': o.category.name,
@@ -40,6 +42,7 @@ def order_out(o):
         'status': o.status,
         'amount_paise': o.amount_paise,
         'created_at': o.created_at,
+        'expires_at': o.expires_at,
         'tickets': [ticket_out(t) for t in o.tickets.all()],
     }
 
@@ -54,6 +57,7 @@ def admin_order_summary(o):
 
 
 def admin_order_detail(o):
+    """Spec 7.12 A71: summary + passes, deliveries (newest first) and the payment."""
     payment = o.payments.order_by('-created_at').first()
     out = admin_order_summary(o)
     out.update({
@@ -63,9 +67,11 @@ def admin_order_detail(o):
         'issued_by': o.issued_by.name if o.issued_by_id else None,
         'tickets': [{**ticket_out(t), 'checked_in_by': t.checked_in_by.name if t.checked_in_by_id else None}
                     for t in o.tickets.all()],
-        'payment': ({'id': str(payment.id), 'order_id': payment.order_id, 'status': payment.status,
-                     'amount_paise': payment.amount_paise, 'refunded_paise': payment.refunded_paise,
-                     'bank_txn_id': payment.bank_txn_id, 'paid_at': payment.paid_at} if payment else None),
+        'deliveries': [delivery_out(m) for m in MessageLog.objects.filter(ticket_order=o)
+                       .exclude(channel='sms').order_by('-created_at')],
+        'payment': ({'order_id': payment.order_id, 'status': payment.status,
+                     'amount_paise': payment.amount_paise, 'bank_txn_id': payment.bank_txn_id,
+                     'paid_at': payment.paid_at, 'refunded_paise': payment.refunded_paise} if payment else None),
     })
     return out
 
@@ -93,7 +99,7 @@ class PublicCategoriesView(APIView):
             items.append({'id': str(c.id), 'name': c.name, 'description': c.description,
                           'price_paise': c.price_paise, 'available': state['available'],
                           'max_per_order': c.max_per_order, 'status': state['status']})
-        on_sale = any(i['status'] != 'closed' for i in items)
+        on_sale = any(i['status'] == 'on_sale' for i in items)
         return Response({'tickets_on_sale': on_sale, 'items': items})
 
 
@@ -133,24 +139,9 @@ class MyTicketsView(APIView):
     def get(self, request):
         orders = (TicketOrder.objects.select_related('category').prefetch_related('tickets')
                   .filter(contestant=request.user)
-                  .exclude(status__in=[OrderStatus.EXPIRED])
+                  .exclude(status=OrderStatus.PENDING)
                   .order_by('-created_at'))
         return Response([order_out(o) for o in orders])
-
-
-def pass_pdf(ticket):
-    event = event_data()
-    order = ticket.order
-    finale = event.get('finale_at')
-    venue = (event.get('venue') or {}).get('name') or ''
-    return build_pdf(
-        f'{ticket.category.name} pass',
-        [('Event', event.get('name') or 'Mrs. Hosur 2027'), ('Date', finale or 'To be announced'),
-         ('Venue', venue or 'To be announced'), ('Category', ticket.category.name),
-         ('Name', order.buyer_name), ('Order number', order.order_no)],
-        qr_data=ticket.code,
-        footer='One person per pass. The QR code works once at the entrance.',
-    )
 
 
 class TicketPdfView(APIView):
@@ -174,12 +165,13 @@ class AdminTicketStatsView(APIView):
     permission_classes = [SA_A_V]
 
     def get(self, request):
-        per_day = {}
-        for t in Ticket.objects.filter(order__status=OrderStatus.PAID).select_related('order'):
-            day = ist_date(t.order.paid_at or t.created_at).isoformat()
-            per_day[day] = per_day.get(day, 0) + 1
-        return Response({'per_category': services.ticket_stats(),
-                         'per_day': [{'date': d, 'count': n} for d, n in sorted(per_day.items())]})
+        from registrations.views import zero_filled_per_day
+
+        # Spec 7.12 A66: passes sold per IST day (paid orders, by paid_at), zero-filled.
+        days = [ist_date(t.order.paid_at or t.created_at)
+                for t in Ticket.objects.filter(order__status=OrderStatus.PAID).select_related('order')]
+        return Response({'per_category': services.ticket_stats(), 'per_day': zero_filled_per_day(days),
+                         'audience_revenue_paise': services.ticket_revenue()})
 
 
 class AdminCategoriesView(APIView):
@@ -273,15 +265,17 @@ class AdminOrdersExportView(APIView):
         fmt = request.query_params.get('format', 'csv')
         if fmt not in ('csv', 'xlsx'):
             raise validation_error({'format': 'Choose csv or xlsx'})
-        header = ['Order no', 'Category', 'Pass code', 'Pass status', 'Buyer', 'Mobile', 'Email',
-                  'Order amount (Rs)', 'Order status', 'Complimentary', 'Checked in at']
+        # Spec 7.12 A70: one row per pass.
+        header = ['Order no', 'Buyer', 'Mobile', 'Email', 'Category', 'Pass code', 'Pass status',
+                  'Checked in at', 'Amount (Rs)', 'Order status', 'Created']
         rows = []
         for order in _filtered_orders(request).prefetch_related('tickets'):
             for t in order.tickets.all() or [None]:
-                rows.append([order.order_no, order.category.name, t.code if t else '', t.status if t else '',
-                             order.buyer_name, order.buyer_mobile, order.buyer_email, order.amount_paise / 100,
-                             order.status, 'yes' if order.is_complimentary else 'no',
-                             timezone.localtime(t.checked_in_at).strftime('%Y-%m-%d %H:%M') if t and t.checked_in_at else ''])
+                rows.append([order.order_no, order.buyer_name, order.buyer_mobile, order.buyer_email,
+                             order.category.name, t.code if t else '', t.status if t else '',
+                             timezone.localtime(t.checked_in_at).strftime('%Y-%m-%d %H:%M') if t and t.checked_in_at else '',
+                             order.amount_paise / 100, order.status,
+                             timezone.localtime(order.created_at).strftime('%Y-%m-%d %H:%M')])
         return export_file(header, rows, fmt, 'audience-passes')
 
 
@@ -326,15 +320,19 @@ class AdminOrderResendView(APIView):
 
     def post(self, request, id):
         order = _order_detail(id)
-        channels = [c for c in (request.data.get('channels') or []) if c in ('whatsapp', 'email')]
-        if not channels:
+        raw = request.data.get('channels')
+        if not isinstance(raw, list) or not raw or any(c not in ('whatsapp', 'email') for c in raw):
             raise validation_error({'channels': 'Choose WhatsApp and/or email'})
         if order.status != OrderStatus.PAID:
             raise ApiError('conflict', 'Only paid orders can be resent')
-        queued = send('ticket_confirmed', channels, services.buyer_recipient(order),
-                      {'quantity': order.quantity, 'category': order.category.name, 'order_no': order.order_no},
-                      ticket_order=order)
-        record(request, 'ticket.resend', 'ticket_order', order.id, f'Resent passes for {order.order_no}')
+        channels = list(dict.fromkeys(raw))
+        number = MessageLog.objects.filter(ticket_order=order, idempotency_key__contains=':resend').count() + 1
+        # Spec 5.4.9: new delivery rows with a counter in the key.
+        queued = send('ticket_confirmed', channels, services.buyer_recipient(order), services.order_variables(order),
+                      ticket_order=order, attachment='passes',
+                      key=f'ticket_order:{order.id}:ticket_confirmed:resend{number}')
+        record(request, 'ticket.resend', 'ticket_order', order.id, f'Resent passes for {order.order_no}',
+               after={'channels': channels})
         return Response({'queued': queued})
 
 
@@ -352,12 +350,5 @@ class AdminTicketCancelView(APIView):
 
     def post(self, request, ticket_id):
         ticket = services.cancel_ticket(ticket_id, request.data.get('reason', ''), request)
-        return Response({'id': str(ticket.id), 'code': ticket.code, 'status': ticket.status})
-
-
-class AdminComplimentaryView(APIView):
-    permission_classes = [SA_A]
-
-    def post(self, request):
-        order = services.complimentary(request.data, request.user, request)
-        return Response(admin_order_detail(_order_detail(order.id)), status=201)
+        return Response({'id': str(ticket.id), 'code': ticket.code, 'status': ticket.status,
+                         'checked_in_at': ticket.checked_in_at})

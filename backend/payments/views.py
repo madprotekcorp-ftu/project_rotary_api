@@ -10,12 +10,12 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from accounts.permissions import SA_A, SA_A_V, SA_ONLY, IsContestant
+from accounts.permissions import SA_A, SA_ONLY, IsContestant
 from api.exceptions import ApiError
 from api.pagination import paginate
 from api.pdf import build_pdf
 from api.utils import apply_date_range, now
-from registrations.models import FileKind, PaymentStatus
+from registrations.models import PaymentStatus
 
 from . import services
 from .gateways import mock_signature
@@ -63,7 +63,7 @@ class ReceiptView(APIView):
         if payment is None:
             raise ApiError('not_found')
         fee = payment.amount_paise - payment.gst_paise
-        number = payment.order_id or f'OFF-{str(payment.id)[:8].upper()}'
+        number = payment.order_id
         data = build_pdf(
             'Payment receipt',
             [
@@ -73,7 +73,6 @@ class ReceiptView(APIView):
                 ('Registration fee', services.rupees(fee)),
                 ('GST', services.rupees(payment.gst_paise)),
                 ('Total paid', services.rupees(payment.amount_paise)),
-                ('Payment mode', payment.mode.title()),
                 ('Bank transaction ID', payment.bank_txn_id or '-'),
                 ('Date', timezone.localtime(payment.paid_at or now()).strftime('%d %b %Y, %I:%M %p IST')),
             ],
@@ -149,12 +148,12 @@ def mock_bank_page(request, order_id):
 # ---------------------------------------------------------------- admin
 
 def payment_out(p):
+    """Spec 7.9 A37 item."""
     reg = p.registration
     return {
         'id': str(p.id),
         'order_id': p.order_id,
         'registration': {'id': str(reg.id), 'reg_no': reg.reg_no, 'full_name': reg.full_name} if reg else None,
-        'mode': p.mode,
         'status': p.status,
         'amount_paise': p.amount_paise,
         'gst_paise': p.gst_paise,
@@ -162,39 +161,22 @@ def payment_out(p):
         'bank_txn_id': p.bank_txn_id,
         'created_at': p.created_at,
         'paid_at': p.paid_at,
-        'verified_by': p.verified_by.name if p.verified_by_id else None,
-        'note': p.note or None,
-        'ack_files': [
-            {'id': str(f.id), 'original_name': f.original_name, 'mime': f.mime}
-            for f in (reg.files.all() if reg else []) if f.kind == FileKind.PAYMENT_ACK
-        ] if p.mode == 'offline' else [],
     }
 
 
 class AdminPaymentsView(APIView):
-    permission_classes = [SA_A_V]
+    """GET /admin/payments (spec 7.9 A37): registration payments, newest first."""
 
-    def get(self, request):
-        qs = (Payment.objects.filter(purpose=Purpose.REGISTRATION)
-              .select_related('registration', 'verified_by').prefetch_related('registration__files')
-              .order_by('-created_at'))
-        status = request.query_params.get('status')
-        mode = request.query_params.get('mode')
-        if status:
-            qs = qs.filter(status=status)
-        if mode:
-            qs = qs.filter(mode=mode)
-        qs = apply_date_range(qs, 'created_at', request)
-        return paginate(request, qs, payment_out)
-
-
-class AdminVerifyView(APIView):
     permission_classes = [SA_A]
 
-    def post(self, request, id):
-        payment = services.verify_offline(id, request.data.get('approved'), request.data.get('note', ''),
-                                          request.user, request)
-        return Response(payment_out(Payment.objects.select_related('registration', 'verified_by').get(pk=payment.pk)))
+    def get(self, request):
+        qs = (Payment.objects.filter(purpose=Purpose.REGISTRATION).select_related('registration')
+              .order_by('-created_at'))
+        status = request.query_params.get('status')
+        if status:
+            qs = qs.filter(status=status)
+        qs = apply_date_range(qs, 'created_at', request)
+        return paginate(request, qs, payment_out)
 
 
 class AdminRefundView(APIView):
@@ -203,4 +185,4 @@ class AdminRefundView(APIView):
     def post(self, request, id):
         payment = services.refund(id, request.data.get('amount_paise'), request.data.get('reason', ''),
                                   request.user, request)
-        return Response(payment_out(Payment.objects.select_related('registration', 'verified_by').get(pk=payment.pk)))
+        return Response(payment_out(Payment.objects.select_related('registration').get(pk=payment.pk)))

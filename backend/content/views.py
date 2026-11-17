@@ -262,8 +262,9 @@ def _announcement_fields(d):
         fields['title'] = 'Must be at most 200 characters'
     if not body:
         fields['body'] = 'Enter the message'
-    if not isinstance(audience, dict) or (audience.get('status') and audience['status'] not in RegStatus.values):
-        fields['audience_filter'] = 'Choose everyone or one status'
+    if (not isinstance(audience, dict) or set(audience) - {'status'}
+            or (audience.get('status') and audience['status'] not in ('submitted', 'waitlisted'))):
+        fields['audience_filter'] = 'Choose everyone, submitted or waitlisted'
     if not isinstance(publish, bool):
         fields['publish'] = 'Must be true or false'
     if fields:

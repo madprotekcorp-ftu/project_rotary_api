@@ -1,7 +1,9 @@
-"""Payments: amounts from server settings only; success only after a verified
-callback AND a matching status check; idempotent locked state changes."""
+"""Payments (online only): amounts from server settings only; success only after a verified
+callback AND a matching status check; idempotent locked state changes; refunds are requested at the
+bank and counted only once completed."""
 
 import logging
+import secrets
 import uuid
 from datetime import timedelta
 
@@ -14,7 +16,7 @@ from messaging.services import registration_recipient, send_after_commit
 from registrations.models import PaymentStatus, RegStatus, Registration
 
 from .gateways import get_gateway, link_expired
-from .models import FINAL_STATES, PayMode, PayStatus, Payment, Purpose
+from .models import FINAL_STATES, GatewayCallback, PayMode, PayStatus, Payment, Purpose, Refund, RefundStatus
 
 logger = logging.getLogger('mrs_hosur')
 
@@ -35,12 +37,6 @@ def rupees(paise):
 
 # ---------------------------------------------------------------- registration payments
 
-def create_offline_payment(reg, settings_row):
-    amount, gst = registration_amount(settings_row)
-    return Payment.objects.create(purpose=Purpose.REGISTRATION, registration=reg, mode=PayMode.OFFLINE,
-                                  amount_paise=amount, gst_paise=gst, status=PayStatus.PENDING)
-
-
 def settle_expired_links(payments):
     """Before opening a new order, ask the gateway about open orders whose payment link has expired,
     so a payment made just before expiry is never followed by a second charge."""
@@ -53,17 +49,17 @@ def create_registration_order(contestant):
     """POST /payments/orders. Returns the open order if one exists (no duplicate charges)."""
     from events.models import EventSettings
 
+    from registrations.services import seats_used
+
     settle_expired_links(Payment.objects.filter(registration__contestant=contestant))
     with transaction.atomic():
         reg = Registration.objects.select_for_update().filter(contestant=contestant).first()
-        if reg is None or reg.submitted_at is None:
-            raise ApiError('conflict', 'Submit your registration before paying')
+        if reg is None or reg.status == RegStatus.DRAFT:
+            raise ApiError('payment_failed', 'Please submit your registration first')
         if reg.status == RegStatus.WAITLISTED:
-            raise ApiError('conflict', 'Waitlisted registrations do not pay yet')
-        if reg.payment_mode != PayMode.ONLINE:
-            raise ApiError('conflict', 'This registration is set to offline payment')
+            raise ApiError('payment_failed', 'Waitlisted registrations cannot pay yet')
         if reg.payment_status in (PaymentStatus.SUCCESS, PaymentStatus.REFUNDED):
-            raise ApiError('conflict', 'This registration is already paid')
+            raise ApiError('payment_failed', 'Already paid')
         open_payment = (Payment.objects.select_for_update()
                         .filter(registration=reg, mode=PayMode.ONLINE, status__in=[PayStatus.CREATED, PayStatus.PENDING])
                         .order_by('-created_at').first())
@@ -73,7 +69,10 @@ def create_registration_order(contestant):
             # Expired link, but the bank has not settled it yet (e.g. "waiting for bank").
             raise ApiError('payment_failed', 'Your previous payment is still being confirmed by the bank. '
                                              'Please check again in a few minutes.')
-        amount, gst = registration_amount(EventSettings.load())
+        settings_row = EventSettings.load()
+        if seats_used() >= settings_row.seat_limit:            # spec 5.1.6: re-check to avoid overselling
+            raise ApiError('seats_full')
+        amount, gst = registration_amount(settings_row)
         payment = Payment.objects.create(purpose=Purpose.REGISTRATION, registration=reg, mode=PayMode.ONLINE,
                                          order_id=new_order_id(), gateway=settings.PAYMENT_GATEWAY,
                                          amount_paise=amount, gst_paise=gst, status=PayStatus.CREATED)
@@ -113,21 +112,37 @@ def public_status(payment):
 
 # ---------------------------------------------------------------- callbacks and verification
 
-def handle_callback(gateway_name, body: bytes, headers: dict):
-    gateway = get_gateway(gateway_name)
-    result = gateway.verify_callback(body, headers)                 # signature check, no DB lock
-    payment = Payment.objects.filter(order_id=result.order_id).first()
-    if payment is None:
-        raise ApiError('not_found')
-    confirmed = gateway.fetch_status(payment)                      # server-to-server check, no DB lock
-    return apply_result(payment.pk, result.raw, confirmed)
+STORED_HEADERS = ('content-type', 'user-agent', 'x-forwarded-for')
+
+
+def handle_callback(gateway_name, body: bytes, headers: dict, kind='callback'):
+    record = GatewayCallback.objects.create(
+        gateway=gateway_name[:32], kind=kind, raw_body=body.decode('utf-8', 'replace')[:20000],
+        headers={k: v for k, v in headers.items() if k.lower() in STORED_HEADERS})
+    try:
+        gateway = get_gateway(gateway_name)
+        result = gateway.verify_callback(body, headers)             # signature check, no DB lock
+        record.signature_valid, record.order_id = True, result.order_id[:64]
+        payment = Payment.objects.filter(order_id=result.order_id).first()
+        if payment is None:
+            raise ApiError('not_found')
+        record.payment = payment
+        confirmed = gateway.fetch_status(payment)                  # server-to-server check, no DB lock
+        payment = apply_result(payment.pk, result.raw, confirmed)
+        record.processed_at = now()
+        return payment
+    except ApiError as exc:
+        record.error = exc.code
+        raise
+    finally:
+        record.save()
 
 
 def handle_browser_return(gateway_name, body: bytes, headers: dict) -> str:
     """The bank POSTs the customer's browser back to us. Record what we can (same checks as the
     webhook), then send the browser to the frontend return page, which polls the order status."""
     try:
-        payment = handle_callback(gateway_name, body, headers)
+        payment = handle_callback(gateway_name, body, headers, kind='return')
     except ApiError as exc:
         logger.warning('Payment return rejected (%s): %s', gateway_name, exc.code)
         payment = _payment_named_in(body)          # nothing recorded; only used to pick the page to show
@@ -181,12 +196,24 @@ def _after_success(payment):
     if payment.purpose == Purpose.REGISTRATION:
         reg = Registration.objects.select_for_update().get(pk=payment.registration_id)
         reg.payment_status = PaymentStatus.SUCCESS
-        reg.save(update_fields=['payment_status', 'updated_at'])
-        send_after_commit('payment_success', ['whatsapp', 'email'], registration_recipient(reg),
-                          {'reg_no': reg.reg_no, 'amount': rupees(payment.amount_paise)}, registration=reg)
+        reg.qr_token = reg.qr_token or secrets.token_urlsafe(32)     # e-pass issued on payment (spec 5.3)
+        reg.pass_delivery_queued_at = now()
+        reg.save(update_fields=['payment_status', 'qr_token', 'pass_delivery_queued_at', 'updated_at'])
+        send_epass(reg)
     else:
         from tickets.services import on_payment_success
         on_payment_success(payment)
+
+
+def send_epass(reg):
+    """Spec 6.1: the e-pass PDF goes out on WhatsApp and email once, after the transaction commits."""
+    from registrations.epass import finale_text, venue_text
+    from content.services import event_data
+
+    event = event_data()
+    send_after_commit('finale_pass', ['whatsapp', 'email'], registration_recipient(reg),
+                      {'reg_no': reg.reg_no, 'date': finale_text(event), 'venue': venue_text(event)},
+                      registration=reg, attachment='epass', key=f'registration:{reg.id}:finale_pass')
 
 
 def _after_failure(payment):
@@ -213,40 +240,24 @@ def recheck_pending():
     return checked
 
 
-# ---------------------------------------------------------------- admin actions
+# ---------------------------------------------------------------- refunds (spec 5.2.7, 5.4.7)
 
-def verify_offline(payment_id, approved, note, admin, request):
-    from audit.services import record
+def pending_refund_paise(payment):
+    return sum(r.amount_paise for r in payment.refunds.filter(status=RefundStatus.REQUESTED))
 
-    if not isinstance(approved, bool):
-        raise validation_error({'approved': 'Must be true or false'})
-    note = (note or '').strip()
-    if not approved and not note:
-        raise validation_error({'note': 'Give a reason for rejecting'})
-    with transaction.atomic():
-        payment = Payment.objects.select_for_update().filter(pk=payment_id, purpose=Purpose.REGISTRATION).first()
-        if payment is None:
-            raise ApiError('not_found')
-        if payment.mode != PayMode.OFFLINE or payment.status != PayStatus.PENDING:
-            raise ApiError('conflict', 'Only offline payments waiting for verification can be verified')
-        reg = Registration.objects.select_for_update().get(pk=payment.registration_id)
-        payment.verified_by = admin
-        payment.note = note
-        if approved:
-            payment.status = PayStatus.SUCCESS
-            payment.paid_at = now()
-            reg.payment_status = PaymentStatus.SUCCESS
-            send_after_commit('payment_success', ['whatsapp', 'email'], registration_recipient(reg),
-                              {'reg_no': reg.reg_no, 'amount': rupees(payment.amount_paise)}, registration=reg)
-        else:
-            payment.status = PayStatus.FAILED
-            reg.payment_status = PaymentStatus.FAILED
-        payment.save()
-        reg.save(update_fields=['payment_status', 'updated_at'])
-        record(request, 'payment.verify', 'payment', payment.id,
-               f"{'Approved' if approved else 'Rejected'} offline payment for {reg.reg_no}",
-               after={'approved': approved, 'note': note})
-    return payment
+
+def request_refund(payment, amount_paise, reason, admin=None):
+    """Ask the bank for a refund. Call inside a transaction holding the payment row lock.
+    Returns the Refund row; it is completed at once by gateways that refund instantly (mock)."""
+    number = payment.refunds.count() + 1
+    merchant_refund_id = f'{payment.order_id[:26]}R{number}'
+    gateway = get_gateway(payment.gateway)
+    ref = gateway.refund(payment, amount_paise, reason, merchant_refund_id)
+    refund = Refund.objects.create(payment=payment, amount_paise=amount_paise, reason=reason, admin=admin,
+                                   merchant_refund_id=merchant_refund_id, gateway_refund_id=str(ref)[:100])
+    if gateway.name == 'mock':
+        complete_refund(refund.pk)
+    return refund
 
 
 def refund(payment_id, amount_paise, reason, admin, request, purpose=Purpose.REGISTRATION):
@@ -260,24 +271,69 @@ def refund(payment_id, amount_paise, reason, admin, request, purpose=Purpose.REG
         if payment is None:
             raise ApiError('not_found')
         if payment.status != PayStatus.SUCCESS:
-            raise ApiError('conflict', 'Only successful payments can be refunded')
-        remaining = payment.amount_paise - payment.refunded_paise
-        if not isinstance(amount_paise, int) or not 1 <= amount_paise <= remaining:
+            raise ApiError('conflict', 'Nothing to refund on this payment')
+        remaining = payment.amount_paise - payment.refunded_paise - pending_refund_paise(payment)
+        if remaining <= 0:
+            raise ApiError('conflict', 'Nothing left to refund on this payment')
+        if not isinstance(amount_paise, int) or isinstance(amount_paise, bool) or not 1 <= amount_paise <= remaining:
             raise validation_error({'amount_paise': f'Enter an amount between 1 and {remaining} paise'})
-        if payment.mode == PayMode.ONLINE:
-            refund_ref = get_gateway(payment.gateway).refund(payment, amount_paise, reason)
-        else:
-            refund_ref = 'offline'
-        payment.refunded_paise += amount_paise
-        refunds = list(payment.gateway_data.get('refunds', []))
-        refunds.append({'amount_paise': amount_paise, 'reason': reason, 'ref': refund_ref, 'at': now().isoformat()})
-        payment.gateway_data = {**payment.gateway_data, 'refunds': refunds}
+        row = request_refund(payment, amount_paise, reason, admin)
+        record(request, 'payment.refund', 'payment', payment.id,
+               f'Refund of {rupees(amount_paise)} requested ({reason})',
+               after={'amount_paise': amount_paise, 'reason': reason, 'refund_id': str(row.id)})
+    check_refunds(payment_id)        # some banks confirm at once; otherwise the refund job completes it
+    payment.refresh_from_db()
+    return payment
+
+
+def complete_refund(refund_pk):
+    """The bank has returned the money: count it, and apply the effects of a full refund."""
+    with transaction.atomic():
+        refund_row = Refund.objects.select_for_update().get(pk=refund_pk)
+        if refund_row.status != RefundStatus.REQUESTED:
+            return refund_row
+        payment = Payment.objects.select_for_update().get(pk=refund_row.payment_id)
+        refund_row.status, refund_row.completed_at = RefundStatus.COMPLETED, now()
+        refund_row.save(update_fields=['status', 'completed_at', 'updated_at'])
+        payment.refunded_paise = min(payment.amount_paise, payment.refunded_paise + refund_row.amount_paise)
         fully = payment.refunded_paise >= payment.amount_paise
         if fully:
             payment.status = PayStatus.REFUNDED
-        payment.save()
+        payment.save(update_fields=['refunded_paise', 'status', 'updated_at'])
         if fully and payment.registration_id:
+            # Spec 5.2.7: a full refund invalidates the e-pass (check-in and download need "success").
             Registration.objects.filter(pk=payment.registration_id).update(payment_status=PaymentStatus.REFUNDED)
-        record(request, 'payment.refund', 'payment', payment.id,
-               f'Refunded {rupees(amount_paise)} ({reason})', after={'amount_paise': amount_paise, 'reason': reason})
-    return payment
+            from registrations.services import promote_from_waitlist
+            transaction.on_commit(promote_from_waitlist)
+        if fully and payment.ticket_order_id:
+            from tickets.services import on_full_refund
+            on_full_refund(payment)
+    return refund_row
+
+
+def check_refunds(payment_id=None):
+    """Worker job: ask the bank about requested refunds and complete or fail them."""
+    qs = Refund.objects.filter(status=RefundStatus.REQUESTED).select_related('payment')
+    if payment_id:
+        qs = qs.filter(payment_id=payment_id)
+    done = 0
+    for row in qs:
+        gateway = get_gateway(row.payment.gateway)
+        if not hasattr(gateway, 'refund_status'):
+            continue
+        try:
+            details = gateway.refund_status(row.payment)
+        except Exception:  # noqa: BLE001 - try again on the next run
+            logger.exception('Refund status check failed for %s', row.merchant_refund_id)
+            continue
+        for item in details:
+            if str(item.get('merchant_refund_id') or '') != row.merchant_refund_id:
+                continue
+            status = str(item.get('refund_status') or '').lower()
+            if 'refunded' in status or 'success' in status or 'completed' in status:
+                complete_refund(row.pk)
+                done += 1
+            elif 'fail' in status or 'reject' in status:
+                Refund.objects.filter(pk=row.pk).update(status=RefundStatus.FAILED, error=status[:200])
+    return done
+

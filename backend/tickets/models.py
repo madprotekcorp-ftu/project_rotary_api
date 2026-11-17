@@ -47,12 +47,13 @@ class TicketOrder(BaseModel):
     status = models.CharField(max_length=10, choices=OrderStatus.choices, default=OrderStatus.PENDING)
     coupon = models.ForeignKey('events.Coupon', null=True, blank=True, on_delete=models.SET_NULL, related_name='+')
     coupon_code = models.CharField(max_length=32, blank=True)
-    is_complimentary = models.BooleanField(default=False)
+    is_complimentary = models.BooleanField(default=False)   # historical rows only (complimentary passes removed)
     issued_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
                                   related_name='+')
     note = models.TextField(null=True, blank=True)
     expires_at = models.DateTimeField(null=True, blank=True)
     paid_at = models.DateTimeField(null=True, blank=True)
+    pass_delivery_queued_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         db_table = 'ticket_orders'

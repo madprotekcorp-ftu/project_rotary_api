@@ -189,12 +189,10 @@ class OmniwareGateway(PaymentGateway):
                                   bank_txn_id=None, raw=rows[-1])
         return pending
 
-    def refund(self, payment, amount_paise, reason):
+    def refund(self, payment, amount_paise, reason, merchant_refund_id):
         if not payment.bank_txn_id:
             raise ApiError('payment_failed', 'This payment has no bank transaction to refund')
-        number = len((payment.gateway_data or {}).get('refunds', [])) + 1
         # Same id on a retry -> Omniware returns the earlier refund instead of refunding twice.
-        merchant_refund_id = f'{payment.order_id[:26]}R{number}'
         data = self._post('/v2/refundrequest', {
             'api_key': self.api_key,
             'transaction_id': payment.bank_txn_id,
@@ -207,7 +205,7 @@ class OmniwareGateway(PaymentGateway):
             error = data.get('error') or {}
             logger.error('Omniware refund failed for %s: %s %s', payment.order_id, error.get('code'), error.get('message'))
             raise ApiError('payment_failed', f"The bank refused the refund: {error.get('message') or 'unknown error'}")
-        return f"omniware:{result['refund_id']}:{merchant_refund_id}"
+        return str(result['refund_id'])
 
     def refund_status(self, payment) -> list:
         """Refunds recorded at Omniware for this payment (status e.g. 'Customer Refunded')."""

@@ -1,18 +1,43 @@
-"""Template-based messaging (WhatsApp, email, SMS). Every attempt is logged."""
+"""Transactional messages (spec section 6): WhatsApp, email and SMS.
 
+* One MessageLog row per channel per send ("MessageDelivery").
+* Automatic sends carry an idempotency key "{source_type}:{source_id}:{template}:{channel}"; a second
+  attempt to create the same row hits the unique key and is skipped, so a repeated bank callback never
+  sends twice.
+* Channels are independent: a WhatsApp failure never blocks the email and vice versa.
+* Temporary errors are retried with back-off (1, 5, 15, 60 minutes; at most 5 attempts) by
+  `retry_due()` in `run_jobs`. Permanent errors are marked failed with the provider's reason.
+* PDFs (contestant e-pass, audience passes) are rebuilt on every attempt from the stored source.
+"""
+
+import logging
 import re
+from datetime import timedelta
 
-from django.db import transaction
+from django.db import IntegrityError, transaction
 
 from api.utils import now
 
-from .models import MessageLog, MessageTemplate
-from .providers import get_provider
+from .models import DeliveryStatus, MessageLog, MessageTemplate
+from .providers import PermanentError, get_provider
+
+logger = logging.getLogger('mrs_hosur')
 
 _VAR = re.compile(r'\{\{\s*(\w+)\s*\}\}')
+RETRY_MINUTES = [1, 5, 15, 60]          # after attempts 1..4; the 5th failure is final
+MAX_ATTEMPTS = 5
+CHANNELS = ('whatsapp', 'email', 'sms')
 
 DEFAULT_TEMPLATES = [
     ('otp', 'sms', 'Login code', 'Your Mrs. Hosur 2027 login code is {{code}}. It expires in 5 minutes.', ['code']),
+    ('finale_pass', 'whatsapp', 'Your Mrs. Hosur 2027 e-pass',
+     'Hi {{name}}, your payment is confirmed. Your Mrs. Hosur 2027 e-pass ({{reg_no}}) is attached. '
+     'Grand Finale: {{date}} at {{venue}}. Please show the QR code at the entrance.',
+     ['name', 'reg_no', 'date', 'venue']),
+    ('ticket_confirmed', 'whatsapp', 'Your Mrs. Hosur 2027 passes',
+     'Hi {{name}}, your {{quantity}} x {{category}} pass(es) are confirmed (order {{order_no}}). '
+     'The passes are attached; each QR code admits one person once.',
+     ['name', 'quantity', 'category', 'order_no']),
     ('registration_received', 'whatsapp', 'Registration received',
      'Hi {{name}}, we have received your Mrs. Hosur 2027 registration. Your registration number is {{reg_no}}.',
      ['name', 'reg_no']),
@@ -22,26 +47,8 @@ DEFAULT_TEMPLATES = [
     ('payment_reminder', 'whatsapp', 'Payment reminder',
      'Hi {{name}}, your Mrs. Hosur 2027 registration is waiting for payment. Complete it here: {{link}}',
      ['name', 'link']),
-    ('needs_changes', 'whatsapp', 'Changes requested',
-     'Hi {{name}}, the organisers asked for changes to your registration {{reg_no}}: {{note}}',
-     ['name', 'reg_no', 'note']),
-    ('shortlisted', 'whatsapp', 'Shortlisted',
-     'Congratulations {{name}}! You have been shortlisted for Mrs. Hosur 2027 ({{reg_no}}).', ['name', 'reg_no']),
-    ('not_selected', 'whatsapp', 'Not selected',
-     'Hi {{name}}, thank you for registering for Mrs. Hosur 2027. Unfortunately you were not selected this time.',
-     ['name']),
-    ('session_update', 'whatsapp', 'Session update',
-     'Hi {{name}}, session update: {{session}} on {{when}}. {{where}}', ['name', 'session', 'when', 'where']),
-    ('session_reminder', 'whatsapp', 'Session reminder',
-     'Hi {{name}}, reminder: {{session}} starts {{when}}.', ['name', 'session', 'when']),
-    ('finale_pass', 'whatsapp', 'E-pass ready',
-     'Hi {{name}}, your Mrs. Hosur 2027 finale e-pass ({{reg_no}}) is ready in your account.', ['name', 'reg_no']),
-    ('ticket_confirmed', 'whatsapp', 'Passes confirmed',
-     'Hi {{name}}, your {{quantity}} x {{category}} pass(es) are confirmed. Order {{order_no}}.',
-     ['name', 'quantity', 'category', 'order_no']),
     ('ticket_reminder', 'whatsapp', 'Finale reminder',
      'Hi {{name}}, see you tomorrow at the Mrs. Hosur 2027 finale! Order {{order_no}}.', ['name', 'order_no']),
-    ('general', 'whatsapp', 'General announcement', 'Hi {{name}}, {{message}}', ['name', 'message']),
 ]
 
 
@@ -64,47 +71,94 @@ def _address(channel, recipient):
     return recipient.get('email') or ''
 
 
-def send(template_key, channels, recipient, variables=None, registration=None, ticket_order=None, attachments=None):
-    """Send one template to one recipient on each channel. Returns the number of messages logged.
+# ---------------------------------------------------------------- queueing
 
-    In development the providers are mocks; delivery is synchronous. In production
-    this runs in a Celery worker with retries (External Integration Pending).
-    """
+def queue(template_key, channels, recipient, variables=None, registration=None, ticket_order=None,
+          attachment='', key=None):
+    """Create one delivery row per channel. Returns the new rows (rows that already exist are skipped)."""
     template = MessageTemplate.objects.filter(key=template_key).first()
     if template is None:
-        return 0
-    data = {'name': recipient.get('name', ''), **(variables or {})}
-    body = render(template.body, data)
-    count = 0
+        logger.error('Message template %s is missing (run seed_content)', template_key)
+        return []
+    body = render(template.body, {'name': recipient.get('name', ''), **(variables or {})})
+    rows = []
     for channel in channels:
         to = _address(channel, recipient)
-        if not to:
+        if channel not in CHANNELS or not to:
             continue
-        log = MessageLog.objects.create(
-            registration=registration, ticket_order=ticket_order, recipient_name=recipient.get('name', ''),
-            channel=channel, template_key=template_key, to=to,
-        )
         try:
-            provider = get_provider(channel)
-            if channel == 'email':
-                result = provider.send(to, template_key, body, attachments=attachments, subject=template.name)
-            else:
-                result = provider.send(to, template_key, body)
-            log.status = 'sent' if result.ok else 'failed'
-            log.provider_id = result.provider_id
-            log.error = result.error
-            log.sent_at = now() if result.ok else None
-        except Exception as exc:  # noqa: BLE001 - a delivery failure must never break the business action
-            log.status = 'failed'
-            log.error = str(exc)[:1000]
-        log.save()
-        count += 1
-    return count
+            with transaction.atomic():
+                rows.append(MessageLog.objects.create(
+                    registration=registration, ticket_order=ticket_order,
+                    recipient_name=recipient.get('name', ''), channel=channel, template_key=template_key, to=to,
+                    subject=template.name, body=body, attachment=attachment,
+                    idempotency_key=f'{key}:{channel}' if key else None,
+                ))
+        except IntegrityError:
+            logger.info('Delivery %s:%s already exists - skipped', key, channel)
+    return rows
+
+
+def send(*args, **kwargs):
+    """Queue and send immediately (each channel on its own). Returns the number of rows created."""
+    rows = queue(*args, **kwargs)
+    for row in rows:
+        deliver(row.pk)
+    return len(rows)
 
 
 def send_after_commit(*args, **kwargs):
-    """Queue a message to be sent only if the surrounding transaction commits."""
+    """Queue and send only if the surrounding transaction commits."""
     transaction.on_commit(lambda: send(*args, **kwargs))
+
+
+# ---------------------------------------------------------------- sending
+
+def _attachments(row):
+    if row.attachment == 'epass' and row.registration_id:
+        from registrations.epass import epass_pdf
+        return [(f'e-pass-{row.registration.reg_no}.pdf', epass_pdf(row.registration), 'application/pdf')]
+    if row.attachment == 'passes' and row.ticket_order_id:
+        from tickets.passes import order_passes_pdf
+        return [(f'passes-{row.ticket_order.order_no}.pdf', order_passes_pdf(row.ticket_order), 'application/pdf')]
+    return []
+
+
+def deliver(row_id):
+    """One attempt for one channel. Never raises: delivery problems must not break business actions."""
+    with transaction.atomic():
+        row = (MessageLog.objects.select_for_update(skip_locked=True)
+               .select_related('registration', 'ticket_order').filter(pk=row_id, status=DeliveryStatus.QUEUED)
+               .first())
+        if row is None:
+            return None
+        row.attempts += 1
+        try:
+            result = get_provider(row.channel).send(row.to, row.template_key, row.body,
+                                                    attachments=_attachments(row), subject=row.subject)
+            row.status, row.provider_id, row.error = DeliveryStatus.SENT, result.provider_id, ''
+            row.sent_at, row.next_retry_at = now(), None
+        except PermanentError as exc:
+            row.status, row.error, row.next_retry_at = DeliveryStatus.FAILED, str(exc)[:1000], None
+        except Exception as exc:  # noqa: BLE001 - timeouts, 5xx, 429 and anything unexpected are retried
+            row.error = str(exc)[:1000] or exc.__class__.__name__
+            if row.attempts >= MAX_ATTEMPTS:
+                row.status, row.next_retry_at = DeliveryStatus.FAILED, None
+            else:
+                row.next_retry_at = now() + timedelta(minutes=RETRY_MINUTES[row.attempts - 1])
+            logger.warning('Delivery %s (%s) attempt %s failed: %s', row.pk, row.channel, row.attempts, row.error)
+        row.save()
+    return row
+
+
+def retry_due():
+    """Worker job (every minute): retry queued deliveries whose back-off has passed."""
+    due = MessageLog.objects.filter(status=DeliveryStatus.QUEUED, next_retry_at__lte=now()).values_list('pk', flat=True)
+    count = 0
+    for pk in list(due[:200]):
+        deliver(pk)
+        count += 1
+    return count
 
 
 def registration_recipient(registration):
@@ -114,3 +168,8 @@ def registration_recipient(registration):
         'whatsapp': registration.whatsapp or registration.mobile,
         'email': registration.email,
     }
+
+
+def delivery_out(row):
+    return {'channel': row.channel, 'to': row.to, 'status': row.status, 'error': row.error or None,
+            'sent_at': row.sent_at}

@@ -178,7 +178,8 @@ MEDIA_ROOT = Path(env('MEDIA_ROOT', str(REPO_DIR / 'var' / 'media')))
 # Private files (photos, ID proofs, payment acknowledgements, PDFs) are never
 # served directly; only through short-lived signed URLs.
 PRIVATE_MEDIA_ROOT = Path(env('PRIVATE_MEDIA_ROOT', str(REPO_DIR / 'var' / 'private')))
-SIGNED_URL_SECONDS = 600
+SIGNED_URL_SECONDS = 600                    # documents (ID proofs, admin file viewer)
+THUMBNAIL_URL_SECONDS = 24 * 3600           # contestant photo thumbnails (spec 14 D7)
 EXPORT_SIGNED_URL_SECONDS = 24 * 3600
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
@@ -292,6 +293,10 @@ if PAYMENT_GATEWAY == 'omniware' and not (OMNIWARE_API_KEY and OMNIWARE_SALT):
 if OMNIWARE_MODE not in ('TEST', 'LIVE'):
     raise ImproperlyConfigured('OMNIWARE_MODE must be TEST or LIVE')
 SMS_PROVIDER = env('SMS_PROVIDER', 'console')
+# Development only: every OTP becomes this code (the frontend's browser tests use 123456). Empty = off.
+DEV_FIXED_OTP = env('DEV_FIXED_OTP', '')
+if DEV_FIXED_OTP and not (len(DEV_FIXED_OTP) == 6 and DEV_FIXED_OTP.isdigit()):
+    raise ImproperlyConfigured('DEV_FIXED_OTP must be 6 digits')
 WHATSAPP_PROVIDER = env('WHATSAPP_PROVIDER', 'mock')
 EMAIL_PROVIDER = env('EMAIL_PROVIDER', 'console')
 EMAIL_FROM = env('EMAIL_FROM', 'Mrs. Hosur 2027 <noreply@example.invalid>')
@@ -304,6 +309,8 @@ if DJANGO_ENV == 'production':
         raise ImproperlyConfigured('DEBUG must be False in production')
     if PAYMENT_GATEWAY == 'mock':
         raise ImproperlyConfigured('The mock payment gateway cannot be used in production')
+    if DEV_FIXED_OTP:
+        raise ImproperlyConfigured('DEV_FIXED_OTP must not be set in production')
     if PAYMENT_GATEWAY == 'omniware' and OMNIWARE_MODE != 'LIVE':
         raise ImproperlyConfigured('OMNIWARE_MODE must be LIVE in production')
     if 'console' in (SMS_PROVIDER, EMAIL_PROVIDER) or WHATSAPP_PROVIDER == 'mock':

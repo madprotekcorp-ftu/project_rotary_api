@@ -17,19 +17,7 @@ def qr_png(data: str) -> bytes:
     return out.getvalue()
 
 
-def build_pdf(
-    title: str,
-    lines: Iterable[tuple[str, str]],
-    *,
-    subtitle: str = '',
-    qr_data: str | None = None,
-    photo: bytes | None = None,
-    footer: str = '',
-    size=A4,
-) -> bytes:
-    """A simple, clean one-page document: heading, label/value rows, optional photo and QR."""
-    out = io.BytesIO()
-    pdf = canvas.Canvas(out, pagesize=size)
+def _draw_page(pdf, size, title, lines, subtitle='', qr_data=None, photo=None, footer=''):
     width, height = size
     margin = 18 * mm
     y = height - margin
@@ -56,7 +44,6 @@ def build_pdf(
         except Exception:  # noqa: BLE001 - a broken photo must not block the document
             pass
 
-    pdf.setFont('Helvetica', 10)
     for label, value in lines:
         pdf.setFont('Helvetica-Bold', 10)
         pdf.drawString(margin, y, f'{label}:')
@@ -75,8 +62,31 @@ def build_pdf(
         pdf.setFont('Helvetica', 8)
         pdf.drawString(margin, margin, footer)
     pdf.showPage()
+
+
+def build_pdf(
+    title: str,
+    lines: Iterable[tuple[str, str]],
+    *,
+    subtitle: str = '',
+    qr_data: str | None = None,
+    photo: bytes | None = None,
+    footer: str = '',
+    size=A4,
+) -> bytes:
+    """A simple, clean one-page document: heading, label/value rows, optional photo and QR."""
+    return build_pdf_pages([dict(title=title, lines=lines, subtitle=subtitle, qr_data=qr_data, photo=photo,
+                                 footer=footer)], size=size)
+
+
+def build_pdf_pages(pages: list[dict], size=A4) -> bytes:
+    """Several pages in one PDF (e.g. one page per audience pass). Each dict takes build_pdf's arguments."""
+    out = io.BytesIO()
+    pdf = canvas.Canvas(out, pagesize=size)
+    for page in pages:
+        _draw_page(pdf, size, **page)
     pdf.save()
     return out.getvalue()
 
 
-__all__ = ['build_pdf', 'qr_png', 'A4', 'A5']
+__all__ = ['build_pdf', 'build_pdf_pages', 'qr_png', 'A4', 'A5']

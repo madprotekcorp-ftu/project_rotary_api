@@ -68,7 +68,7 @@ class SessionMode(models.TextChoices):
 
 
 class Session(BaseModel):
-    """Grooming session (numbers 1-4)."""
+    """Grooming session. Numbers are assigned by the server (1, 2, 3 ...) and closed up on delete."""
 
     number = models.PositiveSmallIntegerField(unique=True)
     title = models.CharField(max_length=160)
@@ -85,6 +85,6 @@ class Session(BaseModel):
     class Meta:
         db_table = 'sessions'
         constraints = [
-            models.CheckConstraint(condition=models.Q(number__gte=1, number__lte=4), name='sessions_number_1_4'),
+            models.CheckConstraint(condition=models.Q(number__gte=1), name='sessions_number_positive'),
         ]
         indexes = [models.Index(fields=['is_published', 'starts_at'], name='sessions_pub_idx')]

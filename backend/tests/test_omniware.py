@@ -11,7 +11,7 @@ from accounts.models import SubjectType
 from api.utils import now
 from messaging.models import MessageLog
 from payments import omniware
-from payments.models import Payment
+from payments.models import Payment, Refund
 from registrations.models import Registration
 
 from .conftest import contestant_client, fill_registration, make_admin, client_for
@@ -28,6 +28,8 @@ class FakeOmniware:
         self.status_rows = None          # None -> "Transaction not found"
         self.status_error = None
         self.refund_error = None
+        self.refunds = []                # what /v2/refundstatus reports
+        self.refund_state = 'Refund Initiated'
 
     def __call__(self, path, params):
         self.calls.append((path, dict(params)))
@@ -42,8 +44,13 @@ class FakeOmniware:
         if path == '/v2/refundrequest':
             if self.refund_error:
                 return {'error': {'code': self.refund_error, 'message': 'The refund amount is greater than transaction amount'}}
-            return {'data': {'transaction_id': params['transaction_id'], 'refund_id': 4351,
+            self.refunds.append({'refund_id': 4351 + len(self.refunds), 'refund_amount': params['amount'],
+                                 'merchant_refund_id': params['merchant_refund_id']})
+            return {'data': {'transaction_id': params['transaction_id'], 'refund_id': self.refunds[-1]['refund_id'],
                              'merchant_refund_id': params['merchant_refund_id']}}
+        if path == '/v2/refundstatus':        # the real API returns `data` as a list
+            return {'data': [{'transaction_id': params['transaction_id'], 'refund_details': [
+                {**r, 'refund_status': self.refund_state} for r in self.refunds]}], 'hash': 'IGNORED'}
         raise AssertionError(path)
 
     def last(self, path):
@@ -89,7 +96,7 @@ def post_form(path, fields):
 def submitted_contestant(mobile='9876543210'):
     contestant, c = contestant_client(mobile)
     fill_registration(c)
-    assert c.post('/api/v1/me/registration/submit', {'payment_mode': 'online'}, format='json').status_code == 200
+    assert c.post('/api/v1/me/registration/submit', {}, format='json').status_code == 200
     return contestant, c
 
 
@@ -240,19 +247,37 @@ def test_refund_goes_to_the_bank(bank):
     admin = make_admin('super_admin')
     a = client_for(SubjectType.ADMIN, admin.id, admin.role)
 
+    # The bank accepts the refund but has not returned the money yet -> "requested", not counted.
     r = a.post(f'/api/v1/admin/payments/{payment.id}/refund', {'amount_paise': 40000, 'reason': 'Test'}, format='json')
     assert r.status_code == 200, r.content
+    assert r.json()['refunded_paise'] == 0
     sent = bank.last('/v2/refundrequest')
     assert sent['transaction_id'] == 'TGDEMNA32405F17E1' and sent['amount'] == '400.00'
     assert sent['merchant_refund_id'] == f'{order_id[:26]}R1' and len(sent['merchant_refund_id']) <= 30
+    row = Refund.objects.get()
+    assert row.status == 'requested' and row.gateway_refund_id == '4351'
+    # The amount still being refunded cannot be refunded twice.
+    r = a.post(f'/api/v1/admin/payments/{payment.id}/refund', {'amount_paise': 999900, 'reason': 'All'}, format='json')
+    assert r.status_code == 422
+
+    bank.refund_state = 'Customer Refunded'              # the refund job sees it completed
+    from payments.services import check_refunds
+    assert check_refunds() == 1
     payment.refresh_from_db()
-    assert payment.refunded_paise == 40000 and payment.gateway_data['refunds'][0]['ref'].startswith('omniware:4351')
+    assert payment.refunded_paise == 40000 and Refund.objects.get().status == 'completed'
+    assert check_refunds() == 0                          # nothing left to check
+
+    # A second refund gets its own id (R2), so the bank never confuses it with the first.
+    r = a.post(f'/api/v1/admin/payments/{payment.id}/refund', {'amount_paise': 10000, 'reason': 'More'}, format='json')
+    assert bank.last('/v2/refundrequest')['merchant_refund_id'] == f'{order_id[:26]}R2'
+    assert r.json()['refunded_paise'] == 50000           # completed at once (status already "Customer Refunded")
+    payment.refresh_from_db()
 
     bank.refund_error = 1039                             # the bank refuses -> nothing recorded
     r = a.post(f'/api/v1/admin/payments/{payment.id}/refund', {'amount_paise': 1000, 'reason': 'Test'}, format='json')
     assert r.status_code == 409 and r.json()['error']['code'] == 'payment_failed'
     payment.refresh_from_db()
-    assert payment.refunded_paise == 40000
+    assert payment.refunded_paise == 50000 and Refund.objects.count() == 2
 
 
 def test_status_api_error_shapes_are_handled(bank):

@@ -24,6 +24,8 @@ def _otp_hash(mobile: str, code: str) -> str:
 def send_otp(mobile: str, request) -> int:
     """Create a fresh 6-digit code (earlier unused codes stop working) and send it by SMS."""
     code = f'{secrets.randbelow(10 ** 6):06d}'
+    if settings.DEBUG and settings.DEV_FIXED_OTP:
+        code = settings.DEV_FIXED_OTP           # development only: lets the frontend's browser tests log in
     with transaction.atomic():
         OtpCode.objects.filter(mobile=mobile, consumed_at__isnull=True, expires_at__gt=now()).update(expires_at=now())
         OtpCode.objects.create(

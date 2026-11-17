@@ -5,13 +5,9 @@ from api.models import BaseModel
 
 
 class RegStatus(models.TextChoices):
+    # Final scope (17 Nov 2026): no selection workflow. Older statuses were migrated to "submitted".
     DRAFT = 'draft', 'Draft'
     SUBMITTED = 'submitted', 'Submitted'
-    PAYMENT_VERIFIED = 'payment_verified', 'Payment verified'
-    UNDER_REVIEW = 'under_review', 'Under review'
-    SHORTLISTED = 'shortlisted', 'Shortlisted'
-    NOT_SELECTED = 'not_selected', 'Not selected'
-    NEEDS_CHANGES = 'needs_changes', 'Needs changes'
     WAITLISTED = 'waitlisted', 'Waitlisted'
 
 
@@ -20,7 +16,6 @@ class PaymentStatus(models.TextChoices):
     PENDING = 'pending', 'Pending'
     SUCCESS = 'success', 'Success'
     FAILED = 'failed', 'Failed'
-    OFFLINE_PENDING = 'offline_pending', 'Offline pending'
     REFUNDED = 'refunded', 'Refunded'
 
 
@@ -59,11 +54,12 @@ class Registration(BaseModel):
     declared_at = models.DateTimeField(null=True, blank=True)
     declared_ip = models.CharField(max_length=45, blank=True)
 
-    payment_mode = models.CharField(max_length=8, blank=True)
+    payment_mode = models.CharField(max_length=8, blank=True)      # legacy (offline payment removed); unused
     payment_status = models.CharField(max_length=16, choices=PaymentStatus.choices, default=PaymentStatus.UNPAID)
-    admin_note = models.TextField(null=True, blank=True)
+    admin_note = models.TextField(null=True, blank=True)           # legacy ("needs changes" removed); unused
     submitted_at = models.DateTimeField(null=True, blank=True)
-    shortlisted_at = models.DateTimeField(null=True, blank=True)
+    shortlisted_at = models.DateTimeField(null=True, blank=True)   # legacy; unused
+    pass_delivery_queued_at = models.DateTimeField(null=True, blank=True)
     checked_in_at = models.DateTimeField(null=True, blank=True)
     checked_in_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
                                       related_name='+')
@@ -83,7 +79,7 @@ class Registration(BaseModel):
 class FileKind(models.TextChoices):
     PHOTO = 'photo', 'Photo'
     ID_PROOF = 'id_proof', 'ID proof'
-    PAYMENT_ACK = 'payment_ack', 'Payment acknowledgement'
+    PAYMENT_ACK = 'payment_ack', 'Payment acknowledgement'   # legacy rows only; uploads no longer accepted
 
 
 class RegistrationFile(BaseModel):

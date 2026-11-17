@@ -48,7 +48,8 @@ class PaymentGateway:
     def fetch_status(self, payment) -> CallbackResult:
         raise NotImplementedError
 
-    def refund(self, payment, amount_paise: int, reason: str) -> str:
+    def refund(self, payment, amount_paise: int, reason: str, merchant_refund_id: str) -> str:
+        """Request a refund. `merchant_refund_id` is unique per refund, so a retry never refunds twice."""
         raise NotImplementedError
 
 
@@ -96,7 +97,7 @@ class MockGateway(PaymentGateway):
         return CallbackResult(order_id=payment.order_id, status=data.get('mock_status', 'pending'),
                               amount_paise=payment.amount_paise, bank_txn_id=data.get('bank_txn_id'))
 
-    def refund(self, payment, amount_paise, reason):
+    def refund(self, payment, amount_paise, reason, merchant_refund_id):
         return f'mock-refund-{uuid.uuid4().hex[:12]}'
 
 

@@ -99,8 +99,8 @@ def test_role_matrix_samples(api):
     _, contestant = contestant_client()
 
     assert v.get('/api/v1/admin/registrations').status_code == 200
-    assert v.post('/api/v1/admin/registrations/bulk-status', {'ids': [], 'status': 'shortlisted'},
-                  format='json').status_code == 403
+    assert v.get('/api/v1/admin/payments').status_code == 403            # viewers: no payments list (spec 3.4)
+    assert v.get('/api/v1/admin/tickets/stats').status_code == 200
     assert v.get('/api/v1/admin/settings').status_code == 403
     assert c.get('/api/v1/admin/checkin/stats').status_code == 200
     assert c.get('/api/v1/admin/registrations').status_code == 403

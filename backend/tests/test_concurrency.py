@@ -67,7 +67,7 @@ def test_parallel_submits_get_unique_gap_free_reg_numbers(settings):
         fill_registration(c, email=f'p{i}@example.com')
         clients.append(c)
     results, errors = _run_parallel([
-        (lambda c=c: c.post('/api/v1/me/registration/submit', {'payment_mode': 'online'}, format='json'))
+        (lambda c=c: c.post('/api/v1/me/registration/submit', {}, format='json'))
         for c in clients])
     assert not errors and all(r.status_code == 200 for r in results)
     numbers = sorted(Registration.objects.values_list('reg_no', flat=True))

@@ -10,7 +10,6 @@ from attendance import views as attendance
 from audit import views as audit
 from content import views as content
 from events import views as events
-from messaging import views as messaging
 from payments import views as payments
 from registrations import views as registrations
 from tickets import views as tickets
@@ -64,26 +63,18 @@ urlpatterns = [
     path('admin/stats', registrations.AdminStatsView.as_view()),
     path('admin/registrations', registrations.AdminRegistrationsView.as_view()),
     path('admin/registrations/export', registrations.AdminRegistrationsExportView.as_view()),
-    path('admin/registrations/bulk-status', registrations.AdminBulkStatusView.as_view()),
     path('admin/registrations/<uuid:id>', registrations.AdminRegistrationDetailView.as_view()),
-    path('admin/registrations/<uuid:id>/status', registrations.AdminStatusView.as_view()),
     path('admin/registrations/<uuid:id>/notes', registrations.AdminNotesView.as_view()),
     path('admin/files/<uuid:file_id>', registrations.AdminFileView.as_view()),
 
     # Admin: payments
     path('admin/payments', payments.AdminPaymentsView.as_view()),
-    path('admin/payments/<uuid:id>/verify', payments.AdminVerifyView.as_view()),
     path('admin/payments/<uuid:id>/refund', payments.AdminRefundView.as_view()),
 
     # Admin: sessions and attendance
     path('admin/sessions', events.AdminSessionsView.as_view()),
     path('admin/sessions/<uuid:id>', events.AdminSessionDetailView.as_view()),
-    path('admin/sessions/<uuid:id>/attendance', attendance.AttendanceView.as_view()),
-    path('admin/sessions/<uuid:id>/notify', events.AdminSessionNotifyView.as_view()),
 
-    # Admin: messaging
-    path('admin/message-templates', messaging.TemplatesView.as_view()),
-    path('admin/messages', messaging.MessagesView.as_view()),
 
     # Admin: check-in
     path('admin/checkin/scan', attendance.CheckinScanView.as_view()),
@@ -107,7 +98,6 @@ urlpatterns = [
 
     # Admin: audience passes
     path('admin/tickets/stats', tickets.AdminTicketStatsView.as_view()),
-    path('admin/tickets/complimentary', tickets.AdminComplimentaryView.as_view()),
     path('admin/tickets/<uuid:ticket_id>/cancel', tickets.AdminTicketCancelView.as_view()),
     path('admin/ticket-categories', tickets.AdminCategoriesView.as_view()),
     path('admin/ticket-categories/<uuid:id>', tickets.AdminCategoryDetailView.as_view()),

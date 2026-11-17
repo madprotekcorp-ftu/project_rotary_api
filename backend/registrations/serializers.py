@@ -1,4 +1,6 @@
-"""Output shapes for registrations (contract Registration object and admin views)."""
+"""Output shapes for registrations (spec 7.3 Registration object and admin views)."""
+
+from django.conf import settings
 
 from api.storage import signed_url
 
@@ -6,7 +8,9 @@ from .models import FileKind
 
 
 def file_url(f):
-    return signed_url(f.storage_key, mime=f.mime)
+    """Photos get long-lived thumbnail links (24 h); ID proofs and documents 10 minutes (spec 14 D7)."""
+    seconds = settings.THUMBNAIL_URL_SECONDS if f.kind == FileKind.PHOTO else settings.SIGNED_URL_SECONDS
+    return signed_url(f.storage_key, seconds, mime=f.mime)
 
 
 def _file_brief(f, with_url=True):
@@ -20,7 +24,6 @@ def registration_out(reg, files=None):
     files = list(reg.files.all()) if files is None else files
     photos = [f for f in files if f.kind == FileKind.PHOTO]
     id_proofs = [f for f in files if f.kind == FileKind.ID_PROOF]
-    acks = [f for f in files if f.kind == FileKind.PAYMENT_ACK]
     return {
         'id': str(reg.id),
         'reg_no': reg.reg_no,
@@ -53,10 +56,7 @@ def registration_out(reg, files=None):
         'decl_media_consent': reg.decl_media_consent,
         'decl_no_guarantee': reg.decl_no_guarantee,
         'decl_terms': reg.decl_terms,
-        'payment_mode': reg.payment_mode or None,
         'payment_status': reg.payment_status,
-        'payment_ack': [_file_brief(f) for f in acks],
-        'admin_note': reg.admin_note,
         'submitted_at': reg.submitted_at,
     }
 
@@ -81,23 +81,12 @@ def summary_out(reg, first_photo=None):
         'age': reg.age,
         'status': reg.status,
         'payment_status': reg.payment_status,
-        'payment_mode': reg.payment_mode or None,
         'submitted_at': reg.submitted_at,
-        'photo_url': signed_url(first_photo.storage_key, mime=first_photo.mime) if first_photo else None,
+        'photo_url': file_url(first_photo) if first_photo else None,
+        'instagram': reg.instagram,
     }
 
 
 def note_out(note):
     return {'id': str(note.id), 'text': note.text,
             'author': {'id': str(note.admin_id), 'name': note.admin.name}, 'created_at': note.created_at}
-
-
-def history_out(h):
-    return {
-        'id': str(h.id),
-        'from_status': h.from_status,
-        'to_status': h.to_status,
-        'note': h.note,
-        'actor': {'id': str(h.actor_admin_id), 'name': h.actor_admin.name} if h.actor_admin_id else None,
-        'created_at': h.created_at,
-    }

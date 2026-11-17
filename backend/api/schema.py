@@ -25,6 +25,13 @@ class ContractAutoSchema(AutoSchema):
     def get_response_serializers(self):
         return OpenApiTypes.OBJECT
 
+    def get_operation_id(self):
+        # List and detail GETs would otherwise share a name (e.g. admin_registrations_retrieve).
+        operation_id = super().get_operation_id()
+        if self.method == 'GET' and self.path.rstrip('/').endswith('}') and operation_id.endswith('_retrieve'):
+            return operation_id[:-len('_retrieve')] + '_detail'
+        return operation_id
+
     def get_tags(self):
         parts = [p for p in self.path.split('/') if p and p not in ('api', 'v1')]
         if not parts:

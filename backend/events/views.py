@@ -134,17 +134,10 @@ class AdminSettingsView(APIView):
 
 # ---------------------------------------------------------------- sessions
 
-def session_out(s, present_ids=None):
-    out = {'id': str(s.id), 'number': s.number, 'title': s.title, 'starts_at': s.starts_at, 'ends_at': s.ends_at,
-           'mode': s.mode, 'venue': s.venue, 'meeting_link': s.meeting_link, 'mentor': s.mentor,
-           'is_published': s.is_published}
-    if present_ids is not None:
-        out['present_registration_ids'] = present_ids
-    return out
-
-
-def _present_ids(session):
-    return [str(rid) for rid in session.attendance.filter(present=True).values_list('registration_id', flat=True)]
+def session_out(s):
+    return {'id': str(s.id), 'number': s.number, 'title': s.title, 'starts_at': s.starts_at, 'ends_at': s.ends_at,
+            'mode': s.mode, 'venue': s.venue, 'meeting_link': s.meeting_link, 'mentor': s.mentor,
+            'is_published': s.is_published}
 
 
 def _session_fields(d):
@@ -180,20 +173,17 @@ class AdminSessionsView(APIView):
     permission_classes = [SA_A]
 
     def get(self, request):
-        return Response([session_out(s, _present_ids(s)) for s in Session.objects.order_by('number')])
+        return Response([session_out(s) for s in Session.objects.order_by('number')])
 
     def post(self, request):
         fields = _session_fields(request.data)
         with transaction.atomic():
             EventSettings.load(lock=True)       # serialises session numbering
-            used = set(Session.objects.values_list('number', flat=True))
-            free = [n for n in (1, 2, 3, 4) if n not in used]
-            if not free:
-                raise ApiError('conflict', 'There can be at most four sessions')
-            session = Session.objects.create(number=free[0], updated_by=request.user, **fields)
+            number = (Session.objects.order_by('-number').values_list('number', flat=True).first() or 0) + 1
+            session = Session.objects.create(number=number, updated_by=request.user, **fields)
             record(request, 'session.create', 'session', session.id, f'Created session {session.number}',
                    after=session_out(session))
-        return Response(session_out(session, []), status=201)
+        return Response(session_out(session), status=201)
 
 
 class AdminSessionDetailView(APIView):
@@ -214,36 +204,19 @@ class AdminSessionDetailView(APIView):
         session.save()
         record(request, 'session.update', 'session', session.id, f'Updated session {session.number}',
                before=before, after=session_out(session))
-        return Response(session_out(session, _present_ids(session)))
+        return Response(session_out(session))
 
     def delete(self, request, id):
-        session = self._get(id)
-        if session.attendance.exists():
-            raise ApiError('conflict', 'This session has attendance records and cannot be deleted')
-        record(request, 'session.delete', 'session', session.id, f'Deleted session {session.number}',
-               before=session_out(session))
-        session.delete()
+        with transaction.atomic():
+            EventSettings.load(lock=True)
+            session = self._get(id)
+            number = session.number
+            record(request, 'session.delete', 'session', session.id, f'Deleted session {number}',
+                   before=session_out(session))
+            session.attendance.all().delete()          # historical attendance rows go with the session
+            session.delete()
+            # Spec 5.9: close up the numbering (ascending, so the unique number never clashes).
+            for later in Session.objects.filter(number__gt=number).order_by('number'):
+                later.number -= 1
+                later.save(update_fields=['number', 'updated_at'])
         return Response(status=204)
-
-
-class AdminSessionNotifyView(APIView):
-    permission_classes = [SA_A]
-
-    def post(self, request, id):
-        session = Session.objects.filter(pk=id).first()
-        if session is None:
-            raise ApiError('not_found')
-        channels = [c for c in (request.data.get('channels') or []) if c in ('whatsapp', 'email', 'sms')]
-        if not channels:
-            raise validation_error({'channels': 'Choose at least one channel'})
-        when = (timezone.localtime(session.starts_at).strftime('%d %b %Y, %I:%M %p')
-                if session.starts_at else 'a date to be announced')
-        where = session.venue or ('Online' if session.mode == SessionMode.ONLINE else '')
-        queued = 0
-        # Audience: shortlisted contestants (assumption A-26).
-        for reg in Registration.objects.filter(status=RegStatus.SHORTLISTED):
-            queued += send('session_update', channels, registration_recipient(reg),
-                           {'session': session.title, 'when': when, 'where': where}, registration=reg)
-        record(request, 'session.notify', 'session', session.id, f'Notified about session {session.number}',
-               after={'channels': channels, 'queued': queued})
-        return Response({'queued': queued})

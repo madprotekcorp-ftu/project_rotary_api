@@ -156,13 +156,18 @@ def _issue_tickets(order):
 def _mark_paid(order):
     order.status = OrderStatus.PAID
     order.paid_at = now()
-    order.save(update_fields=['status', 'paid_at', 'updated_at'])
+    order.pass_delivery_queued_at = now()
+    order.save(update_fields=['status', 'paid_at', 'pass_delivery_queued_at', 'updated_at'])
     if order.coupon_id:
-        Coupon.objects.filter(pk=order.coupon_id).update(used=F('used') + 1)
+        Coupon.objects.filter(pk=order.coupon_id).update(used=F('used') + 1)    # spec 14 D9: counted at payment
     _issue_tickets(order)
-    send_after_commit('ticket_confirmed', ['whatsapp', 'email'], buyer_recipient(order),
-                      {'quantity': order.quantity, 'category': order.category.name, 'order_no': order.order_no},
-                      ticket_order=order)
+    # Spec 6.1: one PDF with every pass, on WhatsApp and email, once.
+    send_after_commit('ticket_confirmed', ['whatsapp', 'email'], buyer_recipient(order), order_variables(order),
+                      ticket_order=order, attachment='passes', key=f'ticket_order:{order.id}:ticket_confirmed')
+
+
+def order_variables(order):
+    return {'quantity': order.quantity, 'category': order.category.name, 'order_no': order.order_no}
 
 
 def buyer_recipient(order):
@@ -183,15 +188,21 @@ def on_payment_success(payment):
         if category.capacity - sold - held >= order.quantity:
             _mark_paid(order)
         else:
-            from payments.gateways import get_gateway
-            get_gateway(payment.gateway).refund(payment, payment.amount_paise, 'No capacity after hold expired')
-            payment.refunded_paise = payment.amount_paise
-            payment.status = PayStatus.REFUNDED
-            payment.note = 'Auto-refunded: late payment after hold expired and no capacity left'
-            payment.save()
+            # Spec 14 D10: refund automatically and mark the order refunded.
+            from payments.services import request_refund
+            payment.note = 'Auto-refund: late payment after the hold expired and no capacity left'
+            payment.save(update_fields=['note', 'updated_at'])
+            request_refund(payment, payment.amount_paise, 'Late payment after hold expired; sold out')
             order.status = OrderStatus.REFUNDED
-            order.note = (order.note or '') + ' Auto-refunded (late payment, sold out).'
+            order.note = 'Auto-refunded (late payment, sold out).'
             order.save(update_fields=['status', 'note', 'updated_at'])
+
+
+def on_full_refund(payment):
+    """Spec 5.4.7: a full refund cancels every pass and marks the order refunded (inside the payment lock)."""
+    TicketOrder.objects.filter(pk=payment.ticket_order_id).update(status=OrderStatus.REFUNDED)
+    Ticket.objects.filter(order_id=payment.ticket_order_id, status=TicketStatus.VALID).update(
+        status=TicketStatus.CANCELLED, cancel_reason='Order refunded')
 
 
 def on_payment_failure(payment):
@@ -215,51 +226,6 @@ def expire_holds():
 
 # ---------------------------------------------------------------- admin actions
 
-def complimentary(data, admin, request):
-    from accounts.models import Contestant
-    from api.validators import is_email, is_mobile
-    from audit.services import record
-
-    try:
-        quantity = int(data.get('quantity'))
-    except (TypeError, ValueError):
-        quantity = 0
-    name = str(data.get('name', '')).strip()
-    mobile = str(data.get('mobile', '')).strip()
-    email = str(data.get('email') or '').strip().lower()
-    fields = {}
-    if quantity < 1:
-        fields['quantity'] = 'Enter at least 1 pass'
-    if not 2 <= len(name) <= 120:
-        fields['name'] = 'Enter the guest name'
-    if not is_mobile(mobile):
-        fields['mobile'] = 'Enter a valid 10-digit mobile number'
-    if email and not is_email(email):
-        fields['email'] = 'Enter a valid email'
-    if fields:
-        raise validation_error(fields)
-    with transaction.atomic():
-        settings_row = EventSettings.load(lock=True)
-        category = TicketCategory.objects.select_for_update().filter(pk=data.get('category_id')).first()
-        if category is None:
-            raise validation_error({'category_id': 'Choose a pass category'})
-        sold, held = counts(category)
-        if category.capacity - sold - held < quantity:
-            raise ApiError('sold_out')
-        # Linked to the OTP account of that mobile so the guest sees the passes after logging in (assumption A-15).
-        contestant, _ = Contestant.objects.get_or_create(mobile=mobile)
-        order = TicketOrder.objects.create(
-            order_no=_next_order_no(settings_row), contestant=contestant, category=category, quantity=quantity,
-            unit_price_paise=0, amount_paise=0, buyer_name=name, buyer_mobile=mobile, buyer_email=email,
-            is_complimentary=True, issued_by=admin, note=(data.get('note') or None),
-        )
-        _mark_paid(order)
-        record(request, 'ticket.complimentary', 'ticket_order', order.id,
-               f'Issued {quantity} complimentary {category.name} pass(es) to {name}',
-               after={'quantity': quantity, 'category': category.name, 'mobile': mobile})
-    return order
-
-
 def cancel_ticket(ticket_id, reason, request):
     from audit.services import record
 
@@ -270,11 +236,17 @@ def cancel_ticket(ticket_id, reason, request):
         ticket = Ticket.objects.select_for_update().filter(pk=ticket_id).first()
         if ticket is None:
             raise ApiError('not_found')
-        if ticket.status != TicketStatus.VALID:
-            raise ApiError('conflict', f'This pass is already {ticket.status}')
+        if ticket.status == TicketStatus.USED:
+            raise ApiError('ticket_used', 'This pass has already been used')
+        if ticket.status == TicketStatus.CANCELLED:
+            raise ApiError('ticket_cancelled', 'This pass is already cancelled')
         ticket.status = TicketStatus.CANCELLED
         ticket.cancel_reason = reason
         ticket.save(update_fields=['status', 'cancel_reason', 'updated_at'])
+        # Spec 5.4.8: no money back; when every pass is cancelled the order becomes cancelled.
+        if not Ticket.objects.filter(order_id=ticket.order_id).exclude(status=TicketStatus.CANCELLED).exists():
+            TicketOrder.objects.filter(pk=ticket.order_id, status=OrderStatus.PAID).update(
+                status=OrderStatus.CANCELLED)
         record(request, 'ticket.cancel', 'ticket', ticket.id, f'Cancelled pass {ticket.code[:8]}... ({reason})')
     return ticket
 
@@ -287,26 +259,26 @@ def refund_order(order_id, amount_paise, reason, admin, request):
         raise ApiError('not_found')
     payment = order.payments.filter(status=PayStatus.SUCCESS).order_by('-paid_at').first()
     if payment is None:
-        raise ApiError('conflict', 'This order has no successful payment to refund')
-    payment = refund(payment.id, amount_paise, reason, admin, request, purpose=Purpose.TICKET_ORDER)
-    if payment.status == PayStatus.REFUNDED:
-        with transaction.atomic():
-            TicketOrder.objects.filter(pk=order.pk).update(status=OrderStatus.REFUNDED)
-            Ticket.objects.filter(order=order, status=TicketStatus.VALID).update(
-                status=TicketStatus.CANCELLED, cancel_reason='Order refunded')
-    order.refresh_from_db()
+        raise ApiError('conflict', 'Nothing to refund on this order')
+    refund(payment.id, amount_paise, reason, admin, request, purpose=Purpose.TICKET_ORDER)
+    order.refresh_from_db()        # a completed full refund has already cancelled the passes (on_full_refund)
     return order
+
+
+def ticket_revenue(**filters):
+    """Spec 5.6: paid orders (incl. later refunded / cancelled) minus completed refunds; each payment once."""
+    revenue = (Payment.objects.filter(purpose=Purpose.TICKET_ORDER, status__in=[PayStatus.SUCCESS, PayStatus.REFUNDED],
+                                      **filters)
+               .aggregate(total=Sum('amount_paise'), refunded=Sum('refunded_paise')))
+    return (revenue['total'] or 0) - (revenue['refunded'] or 0)
 
 
 def ticket_stats():
     rows = []
     for category in TicketCategory.objects.order_by('sort_order'):
         state = category_state(category)
-        revenue = (Payment.objects.filter(purpose=Purpose.TICKET_ORDER, ticket_order__category=category,
-                                          status__in=[PayStatus.SUCCESS, PayStatus.REFUNDED])
-                   .aggregate(total=Sum('amount_paise'), refunded=Sum('refunded_paise')))
         checked = Ticket.objects.filter(category=category, status=TicketStatus.USED).count()
         rows.append({'id': str(category.id), 'name': category.name, 'capacity': category.capacity,
                      'sold': state['sold'], 'remaining': state['remaining'],
-                     'revenue_paise': (revenue['total'] or 0) - (revenue['refunded'] or 0), 'checked_in': checked})
+                     'revenue_paise': ticket_revenue(ticket_order__category=category), 'checked_in': checked})
     return rows
