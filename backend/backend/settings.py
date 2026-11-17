@@ -278,6 +278,19 @@ API_PUBLIC_URL = env('API_PUBLIC_URL', 'http://127.0.0.1:8000').rstrip('/')
 
 PAYMENT_GATEWAY = env('PAYMENT_GATEWAY', 'mock')
 MOCK_GATEWAY_SECRET = env('MOCK_GATEWAY_SECRET', '')
+
+# Omniware (Federal Bank) - used when PAYMENT_GATEWAY=omniware
+OMNIWARE_BASE_URL = env('OMNIWARE_BASE_URL', 'https://pgbiz.omniware.in')
+OMNIWARE_API_KEY = env('OMNIWARE_API_KEY', '')
+OMNIWARE_SALT = env('OMNIWARE_SALT', '')
+OMNIWARE_MODE = env('OMNIWARE_MODE', 'TEST').upper()            # TEST or LIVE
+OMNIWARE_LINK_MINUTES = env_int('OMNIWARE_LINK_MINUTES', 15)    # payment link lifetime (minimum 15)
+OMNIWARE_DEFAULT_CITY = env('OMNIWARE_DEFAULT_CITY', 'Hosur')   # Omniware requires city and zip code
+OMNIWARE_DEFAULT_ZIP = env('OMNIWARE_DEFAULT_ZIP', '635109')    # (pending bank confirmation)
+if PAYMENT_GATEWAY == 'omniware' and not (OMNIWARE_API_KEY and OMNIWARE_SALT):
+    raise ImproperlyConfigured('OMNIWARE_API_KEY and OMNIWARE_SALT are required when PAYMENT_GATEWAY=omniware')
+if OMNIWARE_MODE not in ('TEST', 'LIVE'):
+    raise ImproperlyConfigured('OMNIWARE_MODE must be TEST or LIVE')
 SMS_PROVIDER = env('SMS_PROVIDER', 'console')
 WHATSAPP_PROVIDER = env('WHATSAPP_PROVIDER', 'mock')
 EMAIL_PROVIDER = env('EMAIL_PROVIDER', 'console')
@@ -291,6 +304,8 @@ if DJANGO_ENV == 'production':
         raise ImproperlyConfigured('DEBUG must be False in production')
     if PAYMENT_GATEWAY == 'mock':
         raise ImproperlyConfigured('The mock payment gateway cannot be used in production')
+    if PAYMENT_GATEWAY == 'omniware' and OMNIWARE_MODE != 'LIVE':
+        raise ImproperlyConfigured('OMNIWARE_MODE must be LIVE in production')
     if 'console' in (SMS_PROVIDER, EMAIL_PROVIDER) or WHATSAPP_PROVIDER == 'mock':
         raise ImproperlyConfigured('Console/mock messaging providers cannot be used in production')
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')

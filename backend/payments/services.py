@@ -13,7 +13,7 @@ from api.utils import now, percent_of
 from messaging.services import registration_recipient, send_after_commit
 from registrations.models import PaymentStatus, RegStatus, Registration
 
-from .gateways import get_gateway
+from .gateways import get_gateway, link_expired
 from .models import FINAL_STATES, PayMode, PayStatus, Payment, Purpose
 
 logger = logging.getLogger('mrs_hosur')
@@ -41,10 +41,19 @@ def create_offline_payment(reg, settings_row):
                                   amount_paise=amount, gst_paise=gst, status=PayStatus.PENDING)
 
 
+def settle_expired_links(payments):
+    """Before opening a new order, ask the gateway about open orders whose payment link has expired,
+    so a payment made just before expiry is never followed by a second charge."""
+    for payment in payments.filter(mode=PayMode.ONLINE, status__in=[PayStatus.CREATED, PayStatus.PENDING]):
+        if link_expired(payment):
+            apply_result(payment.pk, None, get_gateway(payment.gateway).fetch_status(payment))
+
+
 def create_registration_order(contestant):
     """POST /payments/orders. Returns the open order if one exists (no duplicate charges)."""
     from events.models import EventSettings
 
+    settle_expired_links(Payment.objects.filter(registration__contestant=contestant))
     with transaction.atomic():
         reg = Registration.objects.select_for_update().filter(contestant=contestant).first()
         if reg is None or reg.submitted_at is None:
@@ -59,12 +68,16 @@ def create_registration_order(contestant):
                         .filter(registration=reg, mode=PayMode.ONLINE, status__in=[PayStatus.CREATED, PayStatus.PENDING])
                         .order_by('-created_at').first())
         if open_payment and open_payment.gateway_data.get('init'):
-            return open_payment
+            if not link_expired(open_payment):
+                return open_payment
+            # Expired link, but the bank has not settled it yet (e.g. "waiting for bank").
+            raise ApiError('payment_failed', 'Your previous payment is still being confirmed by the bank. '
+                                             'Please check again in a few minutes.')
         amount, gst = registration_amount(EventSettings.load())
         payment = Payment.objects.create(purpose=Purpose.REGISTRATION, registration=reg, mode=PayMode.ONLINE,
                                          order_id=new_order_id(), gateway=settings.PAYMENT_GATEWAY,
                                          amount_paise=amount, gst_paise=gst, status=PayStatus.CREATED)
-    return start_gateway_order(payment, registration_recipient(reg),
+    return start_gateway_order(payment, {**registration_recipient(reg), 'city': reg.city},
                                f'{settings.SITE_URL}/payment/return?order_id={payment.order_id}')
 
 
@@ -108,6 +121,32 @@ def handle_callback(gateway_name, body: bytes, headers: dict):
         raise ApiError('not_found')
     confirmed = gateway.fetch_status(payment)                      # server-to-server check, no DB lock
     return apply_result(payment.pk, result.raw, confirmed)
+
+
+def handle_browser_return(gateway_name, body: bytes, headers: dict) -> str:
+    """The bank POSTs the customer's browser back to us. Record what we can (same checks as the
+    webhook), then send the browser to the frontend return page, which polls the order status."""
+    try:
+        payment = handle_callback(gateway_name, body, headers)
+    except ApiError as exc:
+        logger.warning('Payment return rejected (%s): %s', gateway_name, exc.code)
+        payment = _payment_named_in(body)          # nothing recorded; only used to pick the page to show
+    except Exception:  # noqa: BLE001 - never leave the customer on an error page after paying
+        logger.exception('Payment return failed (%s)', gateway_name)
+        payment = _payment_named_in(body)
+    if payment is not None and payment.gateway_data.get('return_url'):
+        return payment.gateway_data['return_url']
+    return settings.SITE_URL
+
+
+def _payment_named_in(body: bytes):
+    from urllib.parse import parse_qs
+
+    try:
+        order_id = (parse_qs(body.decode('utf-8')).get('order_id') or [''])[0]
+    except UnicodeDecodeError:
+        return None
+    return Payment.objects.filter(order_id=order_id).first() if order_id else None
 
 
 def apply_result(payment_pk, raw, confirmed):

@@ -96,6 +96,18 @@ def callback_view(request, gateway):
     return HttpResponse(json.dumps({'ok': True}), content_type='application/json')
 
 
+@csrf_exempt
+def return_view(request, gateway):
+    """The bank sends the customer's browser here (form POST) after paying. We verify and record the
+    result, then redirect (303, so the browser uses GET) to the frontend return page."""
+    if request.method not in ('POST', 'GET'):
+        return HttpResponse(status=405)
+    target = services.handle_browser_return(gateway, request.body, dict(request.headers))
+    response = HttpResponseRedirect(target)
+    response.status_code = 303
+    return response
+
+
 # ---------------------------------------------------------------- mock bank page (development only)
 
 @csrf_exempt

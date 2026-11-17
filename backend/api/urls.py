@@ -46,6 +46,7 @@ urlpatterns = [
     path('payments/orders', payments.CreateOrderView.as_view()),
     path('payments/orders/<str:order_id>', payments.OrderStatusView.as_view()),
     path('payments/callback/<slug:gateway>', payments.callback_view),
+    path('payments/return/<slug:gateway>', payments.return_view),        # browser comes back from the bank
     path('payments/mock/<str:order_id>', payments.mock_bank_page),   # development only (DEBUG + mock gateway)
 
     # Audience passes (buyer)

@@ -3,8 +3,8 @@
 `MockGateway` is the development stand-in for the club's bank (provider not
 chosen yet). It behaves like a hosted-payment-page bank: the browser is
 redirected to a page (served by this backend, DEBUG only), and the result
-comes back as a signed server-to-server callback. The real bank adapter is
-added later as another class with the same four methods.
+comes back as a signed server-to-server callback. The real bank adapter
+(Omniware / Federal Bank) lives in omniware.py and has the same four methods.
 """
 
 import hashlib
@@ -52,6 +52,21 @@ class PaymentGateway:
         raise NotImplementedError
 
 
+def link_expired(payment) -> bool:
+    """True when the gateway's payment link for this order can no longer be used."""
+    from datetime import datetime
+
+    from django.utils import timezone
+
+    expires = (payment.gateway_data or {}).get('link_expires_at')
+    if not expires:
+        return False
+    try:
+        return timezone.now() >= datetime.fromisoformat(expires)
+    except ValueError:
+        return False
+
+
 def mock_signature(payload: dict) -> str:
     message = f"{payload['order_id']}|{payload['status']}|{payload['amount_paise']}|{payload.get('bank_txn_id') or ''}"
     return hmac.new(settings.MOCK_GATEWAY_SECRET.encode(), message.encode(), hashlib.sha256).hexdigest()
@@ -85,7 +100,12 @@ class MockGateway(PaymentGateway):
         return f'mock-refund-{uuid.uuid4().hex[:12]}'
 
 
-GATEWAYS = {'mock': MockGateway}
+def _omniware():
+    from .omniware import OmniwareGateway
+    return OmniwareGateway()
+
+
+GATEWAYS = {'mock': MockGateway, 'omniware': _omniware}
 
 
 def get_gateway(name=None) -> PaymentGateway:
