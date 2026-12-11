@@ -2,8 +2,8 @@
 
 **Date:** 17 November 2026
 **Scope:** `BACKEND_BUILD_SPEC.md` (final scope, 17 Nov 2026)
-**Stack:** Django 6.1 + Django REST Framework, MySQL 8.4 (InnoDB), Python 3.13
-**Test status:** 60 automated tests, all passing on MySQL. They include real parallel-transaction tests.
+**Stack:** Django 6.1 + Django REST Framework, PostgreSQL (driver psycopg 3), Python 3.13+
+**Test status:** 61 automated tests on PostgreSQL: 59 passed, 2 skipped while the temporary demo OTP is on. They include real parallel-transaction tests.
 
 This document covers:
 - how to run the backend;
@@ -17,7 +17,7 @@ This document covers:
 
 | Step | Command (PowerShell) |
 |---|---|
-| MySQL | Windows service `MySQL84` (MySQL Server 8.4), starts automatically |
+| PostgreSQL | A local PostgreSQL server with a database and an application user (see `.env.example`) |
 | Activate the venv | `D:\rotary_api_project\venv\Scripts\Activate.ps1` |
 | Apply migrations | `cd D:\rotary_api_project\backend`, then `python manage.py migrate` |
 | Start the API | `python manage.py runserver 127.0.0.1:8000` |
@@ -33,8 +33,8 @@ This document covers:
 - completes requested refunds.
 
 **Credentials:**
-- **Database:** the app connects as `rotary_user@127.0.0.1` to `rotary_db`. The password is only in the project `.env`, which is git-ignored.
-- **Root:** the MySQL root password is never stored in the project.
+- **Database:** the app connects as the application user named in `.env` (`DB_USER`) to `DB_NAME` on PostgreSQL. The password is only in the project `.env`, which is git-ignored.
+- **Superuser:** the PostgreSQL `postgres` password is never stored in the project.
 
 **Useful URLs:**
 - `http://127.0.0.1:8000/docs`: Swagger, listing every API path

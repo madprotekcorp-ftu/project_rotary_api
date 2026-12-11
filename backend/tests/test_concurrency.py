@@ -1,4 +1,4 @@
-"""Real parallel transactions on MySQL: capacity and registration numbers must hold under load."""
+"""Real parallel transactions on PostgreSQL: capacity and registration numbers must hold under load."""
 
 import threading
 

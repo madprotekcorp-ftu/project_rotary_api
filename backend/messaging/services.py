@@ -127,7 +127,8 @@ def _attachments(row):
 def deliver(row_id):
     """One attempt for one channel. Never raises: delivery problems must not break business actions."""
     with transaction.atomic():
-        row = (MessageLog.objects.select_for_update(skip_locked=True)
+        # of=('self',): lock only this delivery row. PostgreSQL cannot lock the optional (nullable) joined rows.
+        row = (MessageLog.objects.select_for_update(skip_locked=True, of=('self',))
                .select_related('registration', 'ticket_order').filter(pk=row_id, status=DeliveryStatus.QUEUED)
                .first())
         if row is None:

@@ -64,7 +64,8 @@ class Registration(BaseModel):
     checked_in_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
                                       related_name='+')
     qr_token = models.CharField(max_length=64, unique=True, null=True, blank=True)
-    # Set only while the registration is submitted: enforces "email unique among submitted" in MySQL.
+    # Set only while the registration is submitted: enforces "email unique among submitted" with a plain
+    # unique constraint (several NULLs are allowed, so drafts never clash).
     submitted_email = models.CharField(max_length=254, unique=True, null=True, blank=True)
 
     class Meta:

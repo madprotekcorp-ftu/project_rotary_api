@@ -113,27 +113,22 @@ TEMPLATES = [
 WSGI_APPLICATION = 'backend.wsgi.application'
 
 
-# Database (MySQL only)
+# Database (PostgreSQL only; driver: psycopg 3)
+# PostgreSQL's default isolation level is READ COMMITTED and its encoding is UTF-8, which the row locks
+# and multilingual text rely on, so no extra options are needed.
 
 DATABASES = {
     'default': {
-        'ENGINE': 'django.db.backends.mysql',
+        'ENGINE': 'django.db.backends.postgresql',
         'NAME': require_env('DB_NAME'),
         'USER': require_env('DB_USER'),
         'PASSWORD': require_env('DB_PASSWORD'),
         'HOST': env('DB_HOST', '127.0.0.1'),
-        'PORT': env('DB_PORT', '3306'),
+        'PORT': env('DB_PORT', '5432'),
         'CONN_MAX_AGE': 60,
         'CONN_HEALTH_CHECKS': True,
-        'OPTIONS': {
-            'charset': 'utf8mb4',
-            'isolation_level': 'read committed',
-            'init_command': "SET sql_mode='STRICT_TRANS_TABLES', default_storage_engine=INNODB",
-        },
         'TEST': {
             'NAME': 'test_rotary_db',
-            'CHARSET': 'utf8mb4',
-            'COLLATION': 'utf8mb4_0900_ai_ci',
         },
     }
 }
