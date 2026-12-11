@@ -39,39 +39,63 @@ def send_otp(mobile: str, request) -> int:
     return settings.OTP_RESEND_SECONDS
 
 
+# TEMPORARY (client demo, Dec 2026): every mobile number logs in with this code, because no real SMS
+# provider is connected yet. Remove DEMO_OTP and the demo block in verify_otp, and uncomment the
+# ORIGINAL OTP CHECK, before going live.
+DEMO_OTP = '123456'
+
+
 def verify_otp(mobile: str, otp: str, request) -> dict:
-    # Errors are raised only after the transaction commits, so the attempt counter is kept.
-    error = None
-    contestant = None
+    # ------------------------------------------------------------------ ORIGINAL OTP CHECK
+    # Kept for later: restore this block (and delete the TEMPORARY DEMO block below) once a real SMS
+    # provider sends the codes.
+    #
+    # # Errors are raised only after the transaction commits, so the attempt counter is kept.
+    # error = None
+    # contestant = None
+    # with transaction.atomic():
+    #     row = (
+    #         OtpCode.objects.select_for_update()
+    #         .filter(mobile=mobile, consumed_at__isnull=True)
+    #         .order_by('-created_at')
+    #         .first()
+    #     )
+    #     if row is None:
+    #         error = ApiError('otp_invalid', 'Please request a new OTP')
+    #     elif row.expires_at <= now():
+    #         error = ApiError('otp_expired')
+    #     elif row.attempts >= settings.OTP_MAX_ATTEMPTS:
+    #         error = ApiError('otp_invalid', 'Too many wrong attempts. Please request a new OTP')
+    #     elif not hmac.compare_digest(row.code_hash, _otp_hash(mobile, otp)):
+    #         row.attempts += 1
+    #         row.save(update_fields=['attempts', 'updated_at'])
+    #         left = settings.OTP_MAX_ATTEMPTS - row.attempts
+    #         message = 'The OTP is incorrect' if left > 0 else 'Too many wrong attempts. Please request a new OTP'
+    #         error = ApiError('otp_invalid', message)
+    #     else:
+    #         row.consumed_at = now()
+    #         row.save(update_fields=['consumed_at', 'updated_at'])
+    #         contestant, _ = Contestant.objects.get_or_create(mobile=mobile)
+    #         contestant.last_login_at = now()
+    #         contestant.save(update_fields=['last_login_at', 'updated_at'])
+    # if error:
+    #     raise error
+    # pair = tokens.issue_pair(SubjectType.CONTESTANT, contestant.id, request=request)
+    # return {**pair, 'contestant': {'id': str(contestant.id), 'mobile': contestant.mobile}}
+    # ------------------------------------------------------------------ end of ORIGINAL OTP CHECK
+
+    # ------------------------------------------------------------------ TEMPORARY DEMO: only 123456
+    if str(otp or '').strip() != DEMO_OTP:
+        raise ApiError('otp_invalid', 'The OTP is incorrect')
     with transaction.atomic():
-        row = (
-            OtpCode.objects.select_for_update()
-            .filter(mobile=mobile, consumed_at__isnull=True)
-            .order_by('-created_at')
-            .first()
-        )
-        if row is None:
-            error = ApiError('otp_invalid', 'Please request a new OTP')
-        elif row.expires_at <= now():
-            error = ApiError('otp_expired')
-        elif row.attempts >= settings.OTP_MAX_ATTEMPTS:
-            error = ApiError('otp_invalid', 'Too many wrong attempts. Please request a new OTP')
-        elif not hmac.compare_digest(row.code_hash, _otp_hash(mobile, otp)):
-            row.attempts += 1
-            row.save(update_fields=['attempts', 'updated_at'])
-            left = settings.OTP_MAX_ATTEMPTS - row.attempts
-            message = 'The OTP is incorrect' if left > 0 else 'Too many wrong attempts. Please request a new OTP'
-            error = ApiError('otp_invalid', message)
-        else:
-            row.consumed_at = now()
-            row.save(update_fields=['consumed_at', 'updated_at'])
-            contestant, _ = Contestant.objects.get_or_create(mobile=mobile)
-            contestant.last_login_at = now()
-            contestant.save(update_fields=['last_login_at', 'updated_at'])
-    if error:
-        raise error
+        # Codes sent earlier for this number stop working, as with a normal login.
+        OtpCode.objects.filter(mobile=mobile, consumed_at__isnull=True).update(consumed_at=now())
+        contestant, _ = Contestant.objects.get_or_create(mobile=mobile)
+        contestant.last_login_at = now()
+        contestant.save(update_fields=['last_login_at', 'updated_at'])
     pair = tokens.issue_pair(SubjectType.CONTESTANT, contestant.id, request=request)
     return {**pair, 'contestant': {'id': str(contestant.id), 'mobile': contestant.mobile}}
+    # ------------------------------------------------------------------ end of TEMPORARY DEMO
 
 
 def refresh(raw: str, subject_type: str, request) -> dict:

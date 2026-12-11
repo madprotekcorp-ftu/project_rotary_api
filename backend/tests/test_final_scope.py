@@ -82,6 +82,7 @@ def test_removed_endpoints_return_404(admin_client, method, path):
     assert getattr(admin_client, method)(path, {}, format='json').status_code == 404
 
 
+@pytest.mark.skip(reason='TEMPORARY DEMO OTP: 123456 is accepted everywhere until the ORIGINAL OTP CHECK is restored')
 def test_dev_fixed_otp_only_when_configured(settings, api):
     settings.DEV_FIXED_OTP = '123456'
     assert api.post('/api/v1/auth/otp/send', {'mobile': '9876500001'}, format='json').status_code == 200
@@ -97,6 +98,18 @@ def test_dev_fixed_otp_only_when_configured(settings, api):
     api.post('/api/v1/auth/otp/send', {'mobile': '9876500003'}, format='json')
     assert api.post('/api/v1/auth/otp/verify', {'mobile': '9876500003', 'otp': '123456'},
                     format='json').status_code == 400
+
+
+def test_temporary_demo_otp(api):
+    """TEMPORARY DEMO OTP: any mobile logs in with 123456; any other code is refused. Remove with the demo block."""
+    r = api.post('/api/v1/auth/otp/verify', {'mobile': '9876500011', 'otp': '123456'}, format='json')
+    assert r.status_code == 200 and r.json()['access_token'] and r.json()['contestant']['mobile'] == '9876500011'
+    assert api.post('/api/v1/auth/otp/verify', {'mobile': '9876500011', 'otp': '123456'},
+                    format='json').status_code == 200                 # works again (demo)
+    r = api.post('/api/v1/auth/otp/verify', {'mobile': '9876500011', 'otp': '654321'}, format='json')
+    assert r.status_code == 400 and r.json()['error']['code'] == 'otp_invalid'
+    assert api.post('/api/v1/auth/otp/verify', {'mobile': '12345', 'otp': '123456'},
+                    format='json').status_code == 422                 # mobile still validated
 
 
 def test_waitlisted_contestant_announcements(admin_client):
